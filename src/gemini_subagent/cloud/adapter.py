@@ -87,8 +87,12 @@ def _resolve_upstream_session_state_path() -> Path:
     return cfg_root / "agx" / "session_state.json"
 
 
-def _sync_upstream_session_state(cookie_fingerprint: str) -> str:
-    """若上游 session_state.json 存在且 Cookie 指纹变化，清除旧 SNlM0e 并记录新指纹防串号。"""
+def _sync_upstream_session_state(
+    cookie_fingerprint: str,
+    *,
+    authuser: str | None = None,
+) -> str:
+    """若上游 session_state.json 存在且 Cookie 指纹或 authuser 变化，清除旧 SNlM0e 并同步目标账号编号防串号。"""
     state_file = _resolve_upstream_session_state_path()
     if not state_file.is_file():
         return ""
@@ -100,7 +104,10 @@ def _sync_upstream_session_state(cookie_fingerprint: str) -> str:
         return ""
 
     prev_fp = str(raw.get("cookie_fingerprint") or "")
-    if prev_fp == cookie_fingerprint:
+    prev_au = str(raw.get("authuser") or "0").strip()
+    norm_au = str(authuser).strip() if authuser is not None and str(authuser).strip().isdigit() else None
+    au_changed = norm_au is not None and norm_au != prev_au
+    if prev_fp == cookie_fingerprint and not au_changed:
         return "unchanged"
 
     had_snlm0e = bool(raw.get("snlm0e") or raw.get("SNlM0e"))
@@ -109,6 +116,9 @@ def _sync_upstream_session_state(cookie_fingerprint: str) -> str:
     if "SNlM0e" in raw:
         raw["SNlM0e"] = ""
     raw["cookie_fingerprint"] = cookie_fingerprint
+    if norm_au is not None:
+        raw["authuser"] = norm_au
+        raw["rpc_prefix"] = f"/u/{norm_au}/_/BardChatUi" if norm_au != "0" else "/_/BardChatUi"
     try:
         _atomic_write_text_0600(
             state_file,
@@ -136,19 +146,24 @@ class CloudChannelAdapter:
         *,
         source: str,
         config_dir: Path | None = None,
+        authuser: str | None = None,
     ) -> AuthBundle:
-        """原子持久化 Cookie 至 0600 配置文件、记录指纹并刷新 AuthManager 磁盘缓存。"""
+        """原子持久化 Cookie 至 0600 配置文件、记录指纹与可选 authuser 并刷新 AuthManager 磁盘缓存。"""
         missing = [k for k in REQUIRED_COOKIE_KEYS if not cookies.get(k)]
         if missing:
             raise ValueError(f"缺少必需的 Google 会话 Cookie 字段: {', '.join(missing)}")
+        norm_au = str(authuser).strip() if authuser is not None and str(authuser).strip().isdigit() else None
         cookie_fingerprint = hashlib.sha256(
             str(cookies.get("__Secure-1PSID", "")).encode("utf-8")
         ).hexdigest()[:12]
+        diag: dict[str, str] = {"cookie_fingerprint": cookie_fingerprint}
+        if norm_au is not None:
+            diag["authuser"] = norm_au
         bundle = AuthBundle(
             cookies=dict(cookies),
             source=source,
             fetched_at=time.time(),
-            diagnostics={"cookie_fingerprint": cookie_fingerprint},
+            diagnostics=diag,
         )
         cfg_dir = config_dir or Path(
             os.environ.get("GEMINI_SUBAGENT_CONFIG_DIR", str(Path.home() / ".config" / "gemini-subagent"))
@@ -161,7 +176,7 @@ class CloudChannelAdapter:
         cookie_file = cfg_dir / "cookie.txt"
         _atomic_write_text_0600(cookie_file, bundle.cookie_header + "\n")
 
-        sync_status = _sync_upstream_session_state(cookie_fingerprint)
+        sync_status = _sync_upstream_session_state(cookie_fingerprint, authuser=norm_au)
         if sync_status:
             bundle.diagnostics["session_state_sync"] = sync_status
 

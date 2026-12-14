@@ -817,3 +817,35 @@ def test_desktop_adapter_build_mount_plan_and_doctor_deep_multi_account(
     assert mc.metrics["network_mounted_folders"] == ["/mnt/nas/archive"]
     assert "user2" in mc.message
     assert mc.remediation and "bind-folder" in mc.remediation
+
+
+def test_login_explicit_authuser_updates_upstream_rpc_prefix_and_clears_snlm0e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """验收显式 --authuser 2：更新上游 session_state.json 的 authuser/rpc_prefix 并清除旧 SNlM0e。"""
+    agx_dir = tmp_path / "agx"
+    agx_dir.mkdir(parents=True)
+    state_file = agx_dir / "session_state.json"
+    state_file.write_text(
+        json.dumps({"authuser": "0", "rpc_prefix": "/_/BardChatUi", "SNlM0e": "old_xsrf_1"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGX_HOME", str(agx_dir))
+    monkeypatch.setenv("SUBAGENT_HOME", str(tmp_path / "sub_home"))
+    monkeypatch.setenv("SUBAGENT_CLOUD_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("GEMINI_SUBAGENT_CONFIG_DIR", str(tmp_path / "cfg"))
+
+    parser = build_parser()
+    args = parser.parse_args(["login", "--stdin", "--authuser", "2", "--json"])
+    rc = _run_login(args, stdin_reader=lambda: '{"__Secure-1PSID": "au2_val", "SAPISID": "sapi_2"}')
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["authuser"] == "2"
+
+    updated = json.loads(state_file.read_text(encoding="utf-8"))
+    assert updated["authuser"] == "2"
+    assert updated["rpc_prefix"] == "/u/2/_/BardChatUi"
+    assert updated["SNlM0e"] == ""

@@ -85,6 +85,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="指定登录来源：默认 auto（系统默认 Chromium / Chrome 优先 -> Ego Lite CDP -> 通用 CDP -> 本地文件）",
     )
     p_login.add_argument("--profile", default=None, help="可选浏览器 Profile 名称或邮箱关键词")
+    p_login.add_argument(
+        "--authuser",
+        default=None,
+        help="显式指定 Google 多账号编号（如 0 / 1 / 2，对应 gemini.google.com/u/<N>，便于把云端与桌面端显式绑定到不同账号）",
+    )
     p_login.add_argument("--cdp-port", type=int, default=None, help="连接指定本机 127.0.0.1 CDP 端口（如 9222）")
     p_login.add_argument(
         "--launch-chrome-cdp",
@@ -327,12 +332,17 @@ def _run_login(
                     print(f"[gemini-subagent][WARN] {err_payload['error_message']}", file=sys.stderr)
                 return 1
             adapter = CloudChannelAdapter()
-            bundle = adapter.save_cookie_bundle(cookies, source=f"cdp:{actual_port}")
+            bundle = adapter.save_cookie_bundle(
+                cookies,
+                source=f"cdp:{actual_port}",
+                authuser=getattr(args, "authuser", None),
+            )
             out = {
                 "ok": True,
                 "source": bundle.source,
                 "cookie_keys": len(bundle.cookies),
                 "cookie_fingerprint": bundle.diagnostics.get("cookie_fingerprint", ""),
+                "authuser": bundle.diagnostics.get("authuser", ""),
                 "browser": res.get("browser", ""),
                 "display_name": res.get("display_name", ""),
                 "port": actual_port,
@@ -391,12 +401,17 @@ def _run_login(
                 args.as_json,
             )
             return 1
-        bundle = adapter.save_cookie_bundle(cookies, source=src)
+        bundle = adapter.save_cookie_bundle(
+            cookies,
+            source=src,
+            authuser=getattr(args, "authuser", None),
+        )
         out = {
             "ok": True,
             "source": bundle.source,
             "cookie_keys": len(bundle.cookies),
             "cookie_fingerprint": bundle.diagnostics.get("cookie_fingerprint", ""),
+            "authuser": bundle.diagnostics.get("authuser", ""),
             "platform": benv.platform,
         }
         if not args.quiet or args.as_json:
@@ -421,12 +436,17 @@ def _run_login(
             else:
                 print(f"[gemini-subagent][WARN] {err_payload['error_message']}", file=sys.stderr)
             return 1
-        bundle = adapter.save_cookie_bundle(cookies, source=f"cdp:{actual_port}")
+        bundle = adapter.save_cookie_bundle(
+            cookies,
+            source=f"cdp:{actual_port}",
+            authuser=getattr(args, "authuser", None),
+        )
         out = {
             "ok": True,
             "source": bundle.source,
             "cookie_keys": len(bundle.cookies),
             "cookie_fingerprint": bundle.diagnostics.get("cookie_fingerprint", ""),
+            "authuser": bundle.diagnostics.get("authuser", ""),
             "port": actual_port,
             "waited": True,
             "platform": benv.platform,
@@ -480,11 +500,17 @@ def _run_login(
     mgr = AuthManager(cache_dir=cfg.cache_dir, providers=providers, cache_ttl_sec=0.0)
     try:
         bundle = mgr.refresh(min_after=0.0)
-        adapter.save_cookie_bundle(bundle.cookies, source=bundle.source)
+        saved = adapter.save_cookie_bundle(
+            bundle.cookies,
+            source=bundle.source,
+            authuser=getattr(args, "authuser", None),
+        )
         out = {
             "ok": True,
-            "source": bundle.source,
-            "cookie_keys": len(bundle.cookies),
+            "source": saved.source,
+            "cookie_keys": len(saved.cookies),
+            "cookie_fingerprint": saved.diagnostics.get("cookie_fingerprint", ""),
+            "authuser": saved.diagnostics.get("authuser", ""),
             "browser_environment": {
                 "chrome_installed": benv.chrome_installed,
                 "ego_lite_installed": benv.ego_lite_installed,
