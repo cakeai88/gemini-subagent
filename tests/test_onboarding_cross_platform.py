@@ -681,3 +681,139 @@ def test_mcp_serve_stdio_isolates_print_noise_to_stderr(
     tool_payload = json.loads(resp_call["result"]["content"][0]["text"])
     assert tool_payload["ok"] is True
     assert tool_payload["authenticated"] is True
+
+
+# =========================================================================
+# 5. 多账号绑定、跨平台 bind-folder、自适应挂载计划与 doctor 诊断
+# =========================================================================
+
+
+def test_cli_bind_folder_cross_platform_and_path_gates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """验收 bind-folder：非 macOS 返回 ERR_DESKTOP_MACOS_ONLY，macOS 拦截高危目录与受控网络卷，放行外接 SSD。"""
+    # 1. 非 macOS 宿主（Windows / Linux）返回 ERR_DESKTOP_MACOS_ONLY
+    win_router = SubagentRouter(platform_override="win32", lazy_load=False)
+    rc_win = cli_main(["bind-folder", "--dir", str(tmp_path), "--json"], router=win_router)
+    assert rc_win == 1
+    doc_win = json.loads(capsys.readouterr().out)
+    assert doc_win["ok"] is False
+    assert doc_win["error_code"] == "ERR_DESKTOP_MACOS_ONLY"
+
+    desk_win = DesktopChannelAdapter(platform_override="win32")
+    rm_win = desk_win.resolve_mount_info(tmp_path)
+    assert rm_win["ok"] is False
+    assert rm_win["error_code"] == "ERR_DESKTOP_MACOS_ONLY"
+
+    # 2. macOS 拦截高危系统根目录 (/Applications)
+    mac_router = SubagentRouter(platform_override="darwin", lazy_load=False)
+    rc_app = cli_main(["bind-folder", "--dir", "/Applications", "--json"], router=mac_router)
+    assert rc_app == 1
+    doc_app = json.loads(capsys.readouterr().out)
+    assert doc_app["ok"] is False
+    assert doc_app["error_code"] == "ERR_FORBIDDEN_MOUNT_PATH"
+
+    # 3. macOS 显式开启 GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS=1 时拦截网络卷
+    monkeypatch.setenv("GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS", "1")
+    rc_net = cli_main(["bind-folder", "--dir", "/mnt/nas/shared-repo", "--json"], router=mac_router)
+    assert rc_net == 1
+    doc_net = json.loads(capsys.readouterr().out)
+    assert doc_net["ok"] is False
+    assert doc_net["error_code"] == "ERR_FORBIDDEN_MOUNT_PATH"
+    monkeypatch.delenv("GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS", raising=False)
+
+    # 4. macOS 外接 SSD 路径默认放行并支持 --exact 与自动推荐父级工作区
+    from gemini_subagent.desktop import runner as desktop_runner
+
+    seen_calls: list[tuple[Path, float, bool]] = []
+
+    def _fake_guided(target: Path, *, wait_sec: float = 120.0, auto_root: bool = True, **_kw: Any) -> dict[str, Any]:
+        seen_calls.append((target, wait_sec, auto_root))
+        return {
+            "ok": True,
+            "code": 0,
+            "bound": True,
+            "folder_mode": "exact" if not auto_root else "parent",
+            "mount_dir": str(target),
+            "target_dir": str(target),
+            "active_user_alias": "user1",
+            "polls": 1,
+        }
+
+    monkeypatch.setattr(desktop_runner, "guided_connect_folder", _fake_guided)
+    rc_ssd = cli_main(
+        ["bind-folder", "--dir", "/Volumes/MySSD/my-project", "--wait-sec", "15", "--exact", "--json"],
+        router=mac_router,
+    )
+    assert rc_ssd == 0
+    doc_ssd = json.loads(capsys.readouterr().out)
+    assert doc_ssd["ok"] is True
+    assert doc_ssd["bound"] is True
+    assert seen_calls == [(Path("/Volumes/MySSD/my-project"), 15.0, False)]
+
+
+def test_desktop_adapter_build_mount_plan_and_doctor_deep_multi_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验收 DesktopChannelAdapter.build_mount_plan 与 doctor --deep 多账号诊断。"""
+    workspace = tmp_path / "Projects"
+    project = workspace / "new-app"
+    project.mkdir(parents=True)
+
+    desk = DesktopChannelAdapter(platform_override="darwin")
+    monkeypatch.setattr(
+        desk,
+        "resolve_mount_info",
+        lambda _dir: {
+            "ok": True,
+            "folder_mode": "unconnected",
+            "mount_dir": "",
+            "active_user_alias": "user1",
+            "other_accounts_with_dir": ["user2"],
+            "network_mounted_folders": ["/mnt/nas/archive"],
+        },
+    )
+    plan = desk.build_mount_plan(project)
+    assert plan["ok"] is False
+    ap = plan["adaptive_plan"]
+    assert ap["status"] == "switch_account_or_bind"
+    assert ap["scope"] == "workspace_parent"
+    assert ap["suggested_root"] == str(workspace.resolve())
+    assert ap["other_accounts_with_dir"] == ["user2"]
+    assert ap["network_mounted_folders"] == ["/mnt/nas/archive"]
+    assert "gemini-subagent bind-folder --dir" in ap["recommended_command"]
+
+    # doctor --deep 在 macOS 下整合 resolve_mount_info 并回报多账号与网络卷字段
+    class _CloudStub:
+        def auth_status(self) -> dict[str, Any]:
+            return {"authenticated": True, "ttl_sec": 3600}
+
+        def health_probe(self, *, deep: bool = False) -> ChannelHealth:
+            del deep
+            return ChannelHealth(channel="cloud", status=HealthLevel.HEALTHY)
+
+    monkeypatch.setattr(
+        desk,
+        "health_probe",
+        lambda *, deep=False: ChannelHealth(channel="desktop", status=HealthLevel.HEALTHY),
+    )
+    router = SubagentRouter(
+        cloud_adapter=_CloudStub(),
+        desktop_adapter=desk,
+        platform_override="darwin",
+        lazy_load=False,
+    )
+    doc = SubagentDoctor(router, repo_root=str(project))
+    report = doc.run(deep_check=True)
+    mount_checks = [c for c in report.checks if c.component == "desktop_mount"]
+    assert len(mount_checks) == 1
+    mc = mount_checks[0]
+    assert mc.status == "DEGRADED"
+    assert mc.metrics["active_user_alias"] == "user1"
+    assert mc.metrics["other_accounts_with_dir"] == ["user2"]
+    assert mc.metrics["network_mounted_folders"] == ["/mnt/nas/archive"]
+    assert "user2" in mc.message
+    assert mc.remediation and "bind-folder" in mc.remediation

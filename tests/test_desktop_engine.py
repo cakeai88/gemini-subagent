@@ -977,3 +977,325 @@ def test_build_prompt_reused_slot_boundary_and_slot_title_strip(tmp_path: Path) 
     assert "(Slo" not in title_en
     assert "Slot" not in title_en
     assert len(title_en) <= runner.MAX_CONV_TITLE_CHARS
+
+
+def test_multi_account_pool_isolation_and_per_account_pruning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """多账号槽位池严格隔离：user1 与 user2 共存互不串槽，分账号裁剪互不误杀。"""
+    import types
+
+    state_dir = tmp_path / "state"
+    tasks_dir = state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    mount_dir = tmp_path / "workspace_repo"
+    mount_dir.mkdir()
+    now = 1_800_000_000.0
+
+    monkeypatch.setattr(runner, "STATE_DIR", state_dir)
+    monkeypatch.setattr(runner, "TASKS_DIR", tasks_dir)
+    monkeypatch.setattr(runner, "POOL_FILE", state_dir / "conv_pool.json")
+    monkeypatch.setattr(runner, "LOCK_FILE", state_dir / "dispatch.lock")
+    monkeypatch.setattr(runner, "LOCK_QUEUE_DIR", state_dir / "lock_queue")
+
+    pool: dict[str, Any] = {
+        "conversations": {
+            "c_u1_a": {
+                "mount_dir": str(mount_dir),
+                "user_alias": "user1",
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 1,
+                "last_used_ts": now - 50.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+            "c_u2_a": {
+                "mount_dir": str(mount_dir),
+                "user_alias": "user2",
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 0,
+                "last_used_ts": now - 10.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+        }
+    }
+
+    cls_u1 = runner.classify_pool_slots(pool, str(mount_dir), now_ts=now, unfinished_convs=set(), user_alias="user1")
+    assert cls_u1["usable_idle_ids"] == ["c_u1_a"]
+    assert cls_u1["other_account_ids"] == ["c_u2_a"]
+    assert cls_u1["other_account_count"] == 1
+    assert "c_u2_a" in cls_u1["excluded_ids"]
+    assert cls_u1["excluded_reasons"] == {"other_account": 1}
+
+    cls_u2 = runner.classify_pool_slots(pool, str(mount_dir), now_ts=now, unfinished_convs=set(), user_alias="user2")
+    assert cls_u2["usable_idle_ids"] == ["c_u2_a"]
+    assert cls_u2["other_account_ids"] == ["c_u1_a"]
+    assert cls_u2["other_account_count"] == 1
+    assert "c_u1_a" in cls_u2["excluded_ids"]
+
+    pref_u1, excl_u1 = runner.pool_candidates_for_mount(pool, str(mount_dir), user_alias="user1")
+    assert pref_u1 == ["c_u1_a"]
+    assert "c_u2_a" in excl_u1
+
+    # prune_idle_pool_entries 按 (user_alias, mount_dir) 独立裁剪：user1 满槽不误杀 user2
+    prune_pool: dict[str, Any] = {"conversations": {}}
+    for idx in range(4):
+        prune_pool["conversations"][f"u1_{idx}"] = {
+            "mount_dir": str(mount_dir),
+            "user_alias": "user1",
+            "status": "idle",
+            "busy_pid": 0,
+            "turns": idx,
+            "last_used_ts": now - 100.0 + idx * 10.0,
+            "last_done": True,
+            "last_outcome": "done",
+        }
+    for idx in range(2):
+        prune_pool["conversations"][f"u2_{idx}"] = {
+            "mount_dir": str(mount_dir),
+            "user_alias": "user2",
+            "status": "idle",
+            "busy_pid": 0,
+            "turns": idx,
+            "last_used_ts": now - 500.0 + idx * 10.0,
+            "last_done": True,
+            "last_outcome": "done",
+        }
+    pruned = runner.prune_idle_pool_entries(prune_pool, max_idle_per_mount=2)
+    assert pruned == 2
+    remaining_u1 = sorted(k for k, v in prune_pool["conversations"].items() if v["user_alias"] == "user1")
+    remaining_u2 = sorted(k for k, v in prune_pool["conversations"].items() if v["user_alias"] == "user2")
+    assert len(remaining_u1) == 2
+    assert remaining_u2 == ["u2_0", "u2_1"]
+
+    # cmd_pool_free 与 cmd_pool_status 多账号输出及未连接指引验证
+    pool["conversations"]["c_legacy"] = {
+        "mount_dir": str(mount_dir),
+        "status": "idle",
+        "busy_pid": 0,
+        "turns": 0,
+        "last_used_ts": now - 5.0,
+        "last_done": True,
+        "last_outcome": "done",
+    }
+    (state_dir / "conv_pool.json").write_text(json.dumps(pool, ensure_ascii=False), encoding="utf-8")
+
+    monkeypatch.setattr(
+        runner,
+        "run_helper_json",
+        lambda _argv, **_kw: (
+            0,
+            {
+                "ok": True,
+                "folder_mode": "unconnected",
+                "mount_dir": "",
+                "active_user_alias": "user1",
+                "other_accounts_with_dir": ["user2"],
+                "network_mounted_folders": ["/mnt/nas/shared"],
+            },
+        ),
+    )
+    rc_unconn = runner.cmd_pool_free(types.SimpleNamespace(dir=str(mount_dir), json=True))
+    out_unconn = json.loads(capsys.readouterr().out)
+    assert rc_unconn == 1
+    assert out_unconn["active_user_alias"] == "user1"
+    assert out_unconn["other_account_count"] == 1
+    assert out_unconn["other_accounts_with_dir"] == ["user2"]
+    assert out_unconn["network_mounted_folders"] == ["/mnt/nas/shared"]
+
+    rc_unconn_txt = runner.cmd_pool_free(types.SimpleNamespace(dir=str(mount_dir), json=False))
+    txt_unconn = capsys.readouterr().out
+    assert rc_unconn_txt == 1
+    assert "user2" in txt_unconn
+    assert "bind-folder" in txt_unconn
+
+    rc_st = runner.cmd_pool_status(types.SimpleNamespace())
+    out_st = capsys.readouterr().out
+    assert rc_st == 0
+    assert "账号=user1" in out_st
+    assert "账号=user2" in out_st
+    assert "账号=legacy" in out_st
+
+
+def test_forbidden_mount_path_allows_external_ssd_and_gates_network_mounts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """面向公开用户的通用路径校验：放行外接 SSD，硬拦截高危根目录，按环境变量可选拦截网络卷。"""
+    monkeypatch.delenv("GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS", raising=False)
+    monkeypatch.delenv("GEMINI_APP_RUN_BLOCK_NETWORK_MOUNTS", raising=False)
+
+    # 1. 外接高速 SSD 与常规本地项目目录默认放行
+    ext_ssd_proj = "/Volumes/MySSD/my-project"
+    assert runner.is_forbidden_mount_path(ext_ssd_proj)[0] is False
+    assert runner.is_forbidden_mount_path(str(tmp_path / "local-repo"))[0] is False
+    assert runner.is_forbidden_mount_path(str(Path.home() / "Projects" / "demo-app"))[0] is False
+
+    # 2. 高危系统根目录与顶层 /Volumes 默认硬拦截
+    for dangerous in (
+        "/",
+        str(Path.home()),
+        "~",
+        "/Applications",
+        "/System",
+        "/Library",
+        "/Volumes",
+        "/tmp",
+        "/private/tmp",
+    ):
+        blocked, reason = runner.is_forbidden_mount_path(dangerous)
+        assert blocked is True, f"Expected {dangerous} to be forbidden"
+        assert reason
+
+    # 3. 网络卷默认仅识别告警，不硬拦截；显式设置环境变量后硬拦截（仍不误杀外接 SSD）
+    assert runner.is_network_mount_path("/mnt/nas/shared-repo")[0] is True
+    assert runner.is_network_mount_path("smb://fileserver/team/repo")[0] is True
+    assert runner.is_network_mount_path("/Volumes/OfficeShare/repo", mount_fstype_fn=lambda _p: "smbfs")[0] is True
+    assert runner.is_forbidden_mount_path("/mnt/nas/shared-repo")[0] is False
+
+    monkeypatch.setenv("GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS", "1")
+    net_blocked, net_reason = runner.is_forbidden_mount_path("/mnt/nas/shared-repo")
+    assert net_blocked is True
+    assert "网络" in net_reason
+    assert runner.is_forbidden_mount_path("/Volumes/OfficeShare/repo", mount_fstype_fn=lambda _p: "smbfs")[0] is True
+    assert runner.is_forbidden_mount_path(ext_ssd_proj, mount_fstype_fn=lambda _p: "apfs")[0] is False
+
+
+def test_suggest_bind_root_adaptive_parent_and_safe_fallbacks() -> None:
+    """AI 自适应目录推荐：优先安全父级工作区，遇 $HOME 或 /Volumes 自动安全退回单项目。"""
+    home = Path.home()
+
+    # ~/Projects/new-app -> 推荐父级工作区 ~/Projects
+    s_proj = runner.suggest_bind_root(home / "Projects" / "new-app")
+    assert s_proj["scope"] == "workspace_parent"
+    assert s_proj["suggested_root"] == str((home / "Projects").resolve(strict=False))
+    assert s_proj["alternatives"] == [str((home / "Projects" / "new-app").resolve(strict=False))]
+
+    # ~/top-level-repo -> 父目录为 $HOME，严禁推荐 $HOME，安全退回项目本身
+    s_top = runner.suggest_bind_root(home / "top-level-repo")
+    assert s_top["scope"] == "single_project"
+    assert s_top["suggested_root"] == str((home / "top-level-repo").resolve(strict=False))
+    assert s_top["suggested_root"] != str(home.resolve(strict=False))
+
+    # /Volumes/WorkSSD/repos/app-b -> 推荐 /Volumes/WorkSSD/repos
+    s_ssd_sub = runner.suggest_bind_root(Path("/Volumes/WorkSSD/repos/app-b"))
+    assert s_ssd_sub["scope"] == "workspace_parent"
+    assert s_ssd_sub["suggested_root"] == str(Path("/Volumes/WorkSSD/repos").resolve(strict=False))
+
+    # /Volumes/WorkSSD/my-repo -> 绝不推荐 /Volumes；外接盘根本身或项目本身均安全
+    s_ssd_repo = runner.suggest_bind_root(Path("/Volumes/WorkSSD/my-repo"))
+    assert s_ssd_repo["suggested_root"] != "/Volumes"
+
+    # /Volumes/WorkSSD -> 父目录为 /Volumes，绝不推荐 /Volumes，安全退回 single_project
+    s_ssd_root = runner.suggest_bind_root(Path("/Volumes/WorkSSD"))
+    assert s_ssd_root["scope"] == "single_project"
+    assert s_ssd_root["suggested_root"] == str(Path("/Volumes/WorkSSD").resolve(strict=False))
+    assert s_ssd_root["suggested_root"] != "/Volumes"
+
+
+def test_guided_connect_folder_clipboard_polling_and_error_gates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """一键引导绑定：高危目录与受控网络卷拦截、剪贴板自动复制 + 轮询第 3 次收敛、超时返回 ERR_BIND_TIMEOUT。"""
+    monkeypatch.delenv("GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS", raising=False)
+    monkeypatch.delenv("GEMINI_APP_RUN_BLOCK_NETWORK_MOUNTS", raising=False)
+
+    # 1. 高危根目录拦截
+    res_root = runner.guided_connect_folder(Path("/Applications"), emit_guidance=False)
+    assert res_root["ok"] is False
+    assert res_root["code"] == 13
+    assert res_root["error_code"] == "ERR_FORBIDDEN_MOUNT_PATH"
+
+    # 2. 开启网络卷拦截开关时拦截网络路径
+    monkeypatch.setenv("GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS", "1")
+    res_net = runner.guided_connect_folder(Path("/mnt/nas/shared-repo"), emit_guidance=False)
+    assert res_net["ok"] is False
+    assert res_net["code"] == 13
+    assert res_net["error_code"] == "ERR_FORBIDDEN_MOUNT_PATH"
+    monkeypatch.delenv("GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS", raising=False)
+
+    # 3. 剪贴板写入推荐父级工作区 + 第 3 次轮询绑定成功
+    workspace = tmp_path / "my-workspace"
+    project = workspace / "service-a"
+    project.mkdir(parents=True)
+    copied_texts: list[str] = []
+    clock = [0.0]
+    calls = {"n": 0}
+
+    def fake_resolve(_p: Path) -> dict[str, Any]:
+        calls["n"] += 1
+        # call 1 为首次检查，call 2/3 未连接，call 4 为第 3 次轮询命中父级挂载
+        if calls["n"] >= 4:
+            return {
+                "ok": True,
+                "folder_mode": "parent",
+                "mount_dir": str(workspace.resolve()),
+                "active_user_alias": "user1",
+                "other_accounts_with_dir": ["user2"],
+                "network_mounted_folders": [],
+            }
+        return {
+            "ok": True,
+            "folder_mode": "unconnected",
+            "mount_dir": "",
+            "active_user_alias": "user1",
+            "other_accounts_with_dir": ["user2"],
+            "network_mounted_folders": [],
+        }
+
+    def fake_sleep(dt: float) -> None:
+        clock[0] += dt
+
+    res_ok = runner.guided_connect_folder(
+        project,
+        wait_sec=10.0,
+        poll_interval=0.5,
+        auto_root=True,
+        resolve_fn=fake_resolve,
+        copy_fn=lambda txt: copied_texts.append(txt),
+        sleep_fn=fake_sleep,
+        now_fn=lambda: clock[0],
+        emit_guidance=False,
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["bound"] is True
+    assert res_ok["polls"] == 3
+    assert res_ok["active_user_alias"] == "user1"
+    assert res_ok["bind_scope"] == "workspace_parent"
+    assert res_ok["suggested_bind_root"] == str(workspace.resolve())
+    assert copied_texts == [str(workspace.resolve())]
+
+    # 4. 超时返回 ERR_BIND_TIMEOUT，且 auto_root=False 复制精确项目目录
+    copied_exact: list[str] = []
+    clock2 = [0.0]
+    res_timeout = runner.guided_connect_folder(
+        project,
+        wait_sec=1.5,
+        poll_interval=0.5,
+        auto_root=False,
+        resolve_fn=lambda _p: {
+            "ok": True,
+            "folder_mode": "unconnected",
+            "mount_dir": "",
+            "active_user_alias": "user1",
+        },
+        copy_fn=lambda txt: copied_exact.append(txt),
+        sleep_fn=lambda dt: clock2.__setitem__(0, clock2[0] + dt),
+        now_fn=lambda: clock2[0],
+        emit_guidance=False,
+    )
+    assert res_timeout["ok"] is False
+    assert res_timeout["code"] == 13
+    assert res_timeout["error_code"] == "ERR_BIND_TIMEOUT"
+    assert res_timeout["polls"] == 3
+    assert copied_exact == [str(project.resolve())]
+
+    # 5. 防回归门禁：runner.py 中 rename_conversation_best_effort( 严格保持为 1（仅定义、0 自动调用）
+    runner_src = (Path(__file__).resolve().parents[1] / "src/gemini_subagent/desktop/runner.py").read_text(encoding="utf-8")
+    assert runner_src.count("rename_conversation_best_effort(") == 1

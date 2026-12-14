@@ -92,7 +92,7 @@ The table below separates verified architectural mechanisms from host-measured b
 | **Desktop Completion Wakeup** | Fixed `sleep(1.0s)` polling on `result.md`. | macOS kernel `select.kqueue()` (`EVFILT_VNODE`) instant wakeup. | `916.905 ms` -> `0.0069 ms` (**`132884.8x`** mean) |
 | **Single-Account Risk Cap** | Separate channels with no shared account-level in-flight cap. | Fail-closed `single_account` default (`Cloud + Desktop <= 3`, per-channel `<= 2`, stagger `1.5s/3.0s`); auto-throttles to `1` on `429`/`8`/`1030`/`1037`/`1087`; verified `dual_account` unlocks up to `4+4`. | Unit-verified: attempted 4+4 burst under default mode strictly clamped to peak `<= 3` |
 | **Zero-Mouse Prompt-Level Titles** | Pre-warmed slots send generic init prompts and dispatch prompts omit task titles, flooding the sidebar with identical init names. | Fixed at the prompt source: dispatches prepend `任务主题：<brief.md H1>` and pool slots prepend `<dir> 后台任务槽 #N` so Gemini auto-titles natively; **zero automatic GUI `rename-conv`, zero menu popups, zero mouse/focus stealing**. | Eliminates init-title spam with 0 mouse/focus interruptions; unit-locked against regressions |
-| **Model Fidelity & Seatbelt Heal** | No `model_actual` guard; external `.venv` symlinks fail with `exit 126`. | Enforces `model_actual` downgrade guard on Cloud, full-path `--model Neon` on Desktop, and automated `.venv/_python` self-containment. | Full test suite **`69/69`** passing (`0 failed`, including macOS/Windows/Linux onboarding, atomic `0600`, MCP stdout shield, and pool classifier tests) |
+| **Model Fidelity & Seatbelt Heal** | No `model_actual` guard; external `.venv` symlinks fail with `exit 126`. | Enforces `model_actual` downgrade guard on Cloud, full-path `--model Neon` on Desktop, and automated `.venv/_python` self-containment. | Full test suite **`75/75`** passing (`0 failed`, including multi-account pool isolation, AI-adaptive folder binding, atomic `0600`, MCP stdout shield, and cross-platform simulations) |
 <!-- BENCHMARK_TABLE_END -->
 
 Reproduce all benchmarks offline on your own host:
@@ -149,6 +149,9 @@ cat curl.txt | gemini-subagent login --stdin
 # Generate ready-to-paste MCP client JSON with resolved absolute binary path
 gemini-subagent mcp-config --client cursor
 gemini-subagent mcp-config --client claude-code
+
+# macOS multi-account & multi-project adaptive folder binding (auto-suggests safe parent workspace root, copies path to clipboard, polls silently; local external SSDs under /Volumes/* allowed, SMB/NFS network mounts warned, optional GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS=1 hard gate)
+gemini-subagent bind-folder --dir /path/to/your-project
 
 # Inspect detected browsers & login strategy without touching credentials
 gemini-subagent login --detect-only

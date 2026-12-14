@@ -17,6 +17,7 @@ from ..router.models import (
     TaskStatus,
     UnifiedTaskResult,
 )
+from . import runner
 from .engine import DesktopEngine
 
 
@@ -120,6 +121,146 @@ class DesktopChannelAdapter:
     def batch_status(self, task_ids: list[str]) -> dict[str, dict[str, Any]]:
         self._ensure_macos()
         return self.engine.batch_conv_status(task_ids)
+
+    def resolve_mount_info(self, target_dir: Path | str) -> dict[str, Any]:
+        """只读查询目标目录在 Gemini.app 当前激活账号下的连接与多账号挂载状态。"""
+        target_str = str(Path(target_dir).expanduser().resolve(strict=False))
+        if self.platform != "darwin":
+            return {
+                "ok": False,
+                "code": 1,
+                "error_code": "ERR_DESKTOP_MACOS_ONLY",
+                "error": f"ERR_DESKTOP_MACOS_ONLY: Desktop 通道仅支持 macOS + Gemini.app（当前平台: {self.platform}）",
+                "target_dir": target_str,
+                "folder_mode": "unconnected",
+                "mount_dir": "",
+                "active_user_alias": "",
+                "other_accounts_with_dir": [],
+                "network_mounted_folders": [],
+            }
+        if not self.engine.helper_bin.is_file():
+            return {
+                "ok": False,
+                "code": 15,
+                "error_code": "ERR_HELPER_MISSING",
+                "error": f"缺少已编译的 gemini-ax-helper: {self.engine.helper_bin}",
+                "target_dir": target_str,
+                "folder_mode": "unconnected",
+                "mount_dir": "",
+                "active_user_alias": "",
+                "other_accounts_with_dir": [],
+                "network_mounted_folders": [],
+            }
+        data = self.engine._run_helper_cli(["resolve-mount", "--dir", target_str], timeout_sec=10.0)
+        if not isinstance(data, dict):
+            data = {"ok": False, "error": "invalid_resolve_mount_response"}
+        net_folders = data.get("network_mounted_folders")
+        if net_folders is None:
+            net_folders = data.get("nas_connected_folders")
+        data["network_mounted_folders"] = list(net_folders) if isinstance(net_folders, list) else []
+        other_accts = data.get("other_accounts_with_dir")
+        data["other_accounts_with_dir"] = list(other_accts) if isinstance(other_accts, list) else []
+        data["active_user_alias"] = str(data.get("active_user_alias") or "").strip()
+        data.setdefault("folder_mode", "unconnected")
+        data.setdefault("mount_dir", "")
+        data.setdefault("target_dir", target_str)
+        return data
+
+    def build_mount_plan(self, target_dir: Path | str) -> dict[str, Any]:
+        """组合只读挂载解析与 AI 自适应根目录推荐，输出结构化 adaptive_plan。"""
+        raw_target = str(target_dir)
+        target_path = Path(raw_target).expanduser().resolve(strict=False)
+        target_str = str(target_path)
+
+        if self.platform != "darwin":
+            mount_info = self.resolve_mount_info(target_path)
+            return {
+                "ok": False,
+                "error_code": "ERR_DESKTOP_MACOS_ONLY",
+                "error": mount_info.get("error", ""),
+                "target_dir": target_str,
+                "mount_info": mount_info,
+                "adaptive_plan": {
+                    "status": "unsupported_os",
+                    "suggested_root": "",
+                    "scope": "unsupported_os",
+                    "other_accounts_with_dir": [],
+                    "network_mounted_folders": [],
+                    "recommended_command": "",
+                    "reason": str(mount_info.get("error") or ""),
+                },
+            }
+
+        forbidden, forbidden_reason = runner.is_forbidden_mount_path(raw_target)
+        if forbidden:
+            return {
+                "ok": False,
+                "error_code": "ERR_FORBIDDEN_MOUNT_PATH",
+                "error": forbidden_reason,
+                "target_dir": raw_target,
+                "adaptive_plan": {
+                    "status": "forbidden",
+                    "suggested_root": "",
+                    "scope": "forbidden",
+                    "other_accounts_with_dir": [],
+                    "network_mounted_folders": [],
+                    "recommended_command": "",
+                    "reason": forbidden_reason,
+                },
+            }
+
+        mount_info = self.resolve_mount_info(target_path)
+        suggestion = runner.suggest_bind_root(target_path)
+        folder_mode = str(mount_info.get("folder_mode") or "unconnected")
+        active_user_alias = str(mount_info.get("active_user_alias") or "").strip()
+        mount_dir = str(mount_info.get("mount_dir") or "").strip()
+        other_accounts = list(mount_info.get("other_accounts_with_dir") or [])
+        net_folders = list(mount_info.get("network_mounted_folders") or [])
+        is_net, _ = runner.is_network_mount_path(raw_target)
+        if is_net and target_str not in net_folders:
+            net_folders.append(target_str)
+
+        if mount_info.get("ok") and folder_mode in ("exact", "parent"):
+            status = "ready"
+            suggested_root = mount_dir or str(suggestion["suggested_root"])
+            recommended_command = ""
+            reason = f"目录已在当前账号 ({active_user_alias or 'default'}) 下就绪（{folder_mode}: {suggested_root}）。"
+        elif other_accounts:
+            status = "switch_account_or_bind"
+            suggested_root = str(suggestion["suggested_root"])
+            recommended_command = f"gemini-subagent bind-folder --dir {target_str}"
+            other_aliases = runner._format_other_account_aliases(other_accounts)
+            acct_desc = active_user_alias or "当前激活账号"
+            reason = (
+                f"当前激活账号 {acct_desc} 尚未连接该目录，账号 {', '.join(other_aliases)} 已绑定；"
+                f"可切回 {', '.join(other_aliases)}，或为当前账号一次性绑定 {suggested_root}。"
+            )
+        else:
+            status = "bind_required"
+            suggested_root = str(suggestion["suggested_root"])
+            recommended_command = f"gemini-subagent bind-folder --dir {target_str}"
+            reason = str(suggestion.get("reason") or "")
+
+        return {
+            "ok": status == "ready",
+            "target_dir": target_str,
+            "active_user_alias": active_user_alias,
+            "mount_info": mount_info,
+            "suggestion": suggestion,
+            "adaptive_plan": {
+                "status": status,
+                "folder_mode": folder_mode,
+                "mount_dir": mount_dir,
+                "active_user_alias": active_user_alias,
+                "suggested_root": suggested_root,
+                "scope": str(suggestion["scope"]),
+                "alternatives": list(suggestion.get("alternatives") or []),
+                "other_accounts_with_dir": other_accounts,
+                "network_mounted_folders": net_folders,
+                "recommended_command": recommended_command,
+                "reason": reason,
+            },
+        }
 
     def health_probe(self, *, deep: bool = False) -> ChannelHealth:
         if self.platform != "darwin":

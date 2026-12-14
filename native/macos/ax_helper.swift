@@ -76,6 +76,8 @@ struct JSONResult: Codable {
     var gemini_installed: Bool?
     var connected_folders: [String]?
     var active_user_alias: String?
+    var other_accounts_with_dir: [String]?
+    var network_mounted_folders: [String]?
     var recommended_roots: [String: Bool]?
     var backup_skipped: Bool?
     var conv_id: String?
@@ -142,11 +144,69 @@ func plistPath() -> String {
     return NSHomeDirectory() + "/" + kDefaultPlistRelPath
 }
 
+let kCanonicalHomeDir = canonicalPath(NSHomeDirectory())
+
 func isAllowedMountRoot(_ path: String) -> Bool {
-    if path == "/" || path == "/Users" || path == "/Volumes" || path == "/tmp" || path == "/private/tmp" {
+    let canon = canonicalPath(path)
+    let blockedExact: Set<String> = [
+        "/",
+        "/Users",
+        "/Volumes",
+        "/tmp",
+        "/private/tmp",
+        "/Applications",
+        "/System",
+        "/Library",
+        "/private",
+        "/var",
+        "/private/var",
+        "/etc",
+        "/private/etc",
+        "/bin",
+        "/sbin",
+        "/usr",
+        kCanonicalHomeDir,
+    ]
+    if blockedExact.contains(canon) {
         return false
     }
-    return path.hasPrefix("/")
+    return canon.hasPrefix("/")
+}
+
+func isNetworkVolumePath(_ path: String) -> Bool {
+    let canon = canonicalPath(path)
+    if canon == "/mnt/nas" || canon.hasPrefix("/mnt/nas/") {
+        return true
+    }
+    var probe = canon
+    let fm = FileManager.default
+    while !probe.isEmpty {
+        if fm.fileExists(atPath: probe) {
+            let url = URL(fileURLWithPath: probe)
+            if let vals = try? url.resourceValues(forKeys: [.volumeIsLocalKey]),
+               vals.volumeIsLocal == false {
+                return true
+            }
+            return false
+        }
+        let parent = (probe as NSString).deletingLastPathComponent
+        if parent == probe || parent.isEmpty {
+            break
+        }
+        probe = parent
+    }
+    return false
+}
+
+func shouldBlockNetworkMounts() -> Bool {
+    let env = ProcessInfo.processInfo.environment
+    for key in ["GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS", "GEMINI_APP_RUN_BLOCK_NETWORK_MOUNTS"] {
+        if let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           raw == "1" || raw == "true" || raw == "yes" {
+            return true
+        }
+    }
+    return false
 }
 
 func isPath(_ targetCanonical: String, under rootCanonical: String) -> Bool {
@@ -270,39 +330,167 @@ func connectedFolderBookmarkDicts(in dict: NSDictionary, activeUserAlias: String
     return out
 }
 
-func readAuthorizedConnectedFolders(activeUserAlias: String? = resolveActiveUserAlias()) -> [String] {
+func resolveBookmarkPath(_ data: Data) -> String? {
+    var isStale = false
+    if let url = try? URL(
+        resolvingBookmarkData: data,
+        options: [.withoutUI, .withoutMounting],
+        relativeTo: nil,
+        bookmarkDataIsStale: &isStale
+    ), !isStale, !url.path.isEmpty {
+        return canonicalPath(url.path)
+    }
+    if let vals = URL.resourceValues(forKeys: [.pathKey], fromBookmarkData: data),
+       let rawPath = vals.path, !rawPath.isEmpty {
+        let p = canonicalPath(rawPath)
+        if FileManager.default.fileExists(atPath: p) {
+            return p
+        }
+    }
+    return nil
+}
+
+func readConnectedFoldersByAccount() -> [String: [String]] {
+    let path = plistPath()
+    guard let dict = NSDictionary(contentsOfFile: path) else { return [:] }
+    let blockNet = shouldBlockNetworkMounts()
+    var byAccount: [String: Set<String>] = [:]
+
+    let keys = (dict.allKeys as? [String] ?? []).sorted()
+    for key in keys {
+        guard key.count > kConnectedFoldersPlistKeySuffix.count,
+              key.hasSuffix(kConnectedFoldersPlistKeySuffix),
+              let bms = dict[key] as? [String: Data] else {
+            continue
+        }
+        let alias = String(key.dropLast(kConnectedFoldersPlistKeySuffix.count))
+        guard !alias.isEmpty else { continue }
+        var paths = byAccount[alias] ?? []
+        for (_, data) in bms {
+            if let p = resolveBookmarkPath(data),
+               isAllowedMountRoot(p),
+               (!blockNet || !isNetworkVolumePath(p)) {
+                paths.insert(p)
+            }
+        }
+        byAccount[alias] = paths
+    }
+
+    if ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PLIST"] != nil,
+       let testByAcct = dict["test_connected_folders_by_account"] as? [String: [String]] {
+        for (alias, rawList) in testByAcct where !alias.isEmpty {
+            var paths = byAccount[alias] ?? []
+            for raw in rawList {
+                let p = canonicalPath(raw)
+                if isAllowedMountRoot(p), (!blockNet || !isNetworkVolumePath(p)) {
+                    paths.insert(p)
+                }
+            }
+            byAccount[alias] = paths
+        }
+    }
+
+    var result: [String: [String]] = [:]
+    for (alias, paths) in byAccount {
+        result[alias] = paths.sorted()
+    }
+    return result
+}
+
+func findOtherAccountsWithFolder(targetCanonical: String, excludeAlias: String?) -> [String] {
+    let canonTarget = canonicalPath(targetCanonical)
+    let byAccount = readConnectedFoldersByAccount()
+    var matched: [String] = []
+    for (alias, roots) in byAccount {
+        if let excl = excludeAlias, !excl.isEmpty, alias == excl {
+            continue
+        }
+        if findBestConnectedRoot(targetCanonical: canonTarget, roots: roots) != nil {
+            matched.append(alias)
+        }
+    }
+    return matched.sorted()
+}
+
+func detectNetworkMountedFolders(activeUserAlias: String?) -> [String] {
     let path = plistPath()
     guard let dict = NSDictionary(contentsOfFile: path) else { return [] }
     var paths: Set<String> = []
 
     for bms in connectedFolderBookmarkDicts(in: dict, activeUserAlias: activeUserAlias) {
         for (_, data) in bms {
-            var isStale = false
-            if let url = try? URL(
-                resolvingBookmarkData: data,
-                options: [.withoutUI, .withoutMounting],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            ), !isStale {
-                let p = canonicalPath(url.path)
-                if isAllowedMountRoot(p) {
-                    paths.insert(p)
-                }
-            } else if let vals = URL.resourceValues(forKeys: [.pathKey], fromBookmarkData: data),
-                      let rawPath = vals.path, !rawPath.isEmpty {
-                let p = canonicalPath(rawPath)
-                if isAllowedMountRoot(p) && FileManager.default.fileExists(atPath: p) {
+            if let p = resolveBookmarkPath(data), isNetworkVolumePath(p) {
+                paths.insert(p)
+            }
+        }
+    }
+    if ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PLIST"] != nil {
+        if let testArr = dict["test_connected_folders"] as? [String] {
+            for raw in testArr {
+                let p = canonicalPath(raw)
+                if isNetworkVolumePath(p) {
                     paths.insert(p)
                 }
             }
         }
+        if let byAcct = dict["test_connected_folders_by_account"] as? [String: [String]] {
+            let lists: [[String]]
+            if let alias = activeUserAlias, !alias.isEmpty {
+                lists = byAcct[alias].map { [$0] } ?? []
+            } else {
+                lists = Array(byAcct.values)
+            }
+            for arr in lists {
+                for raw in arr {
+                    let p = canonicalPath(raw)
+                    if isNetworkVolumePath(p) {
+                        paths.insert(p)
+                    }
+                }
+            }
+        }
     }
-    if ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PLIST"] != nil,
-       let testArr = dict["test_connected_folders"] as? [String] {
-        for raw in testArr {
-            let p = canonicalPath(raw)
-            if isAllowedMountRoot(p) {
+    return paths.sorted()
+}
+
+func readAuthorizedConnectedFolders(activeUserAlias: String? = resolveActiveUserAlias()) -> [String] {
+    let path = plistPath()
+    guard let dict = NSDictionary(contentsOfFile: path) else { return [] }
+    let blockNet = shouldBlockNetworkMounts()
+    var paths: Set<String> = []
+
+    for bms in connectedFolderBookmarkDicts(in: dict, activeUserAlias: activeUserAlias) {
+        for (_, data) in bms {
+            if let p = resolveBookmarkPath(data),
+               isAllowedMountRoot(p),
+               (!blockNet || !isNetworkVolumePath(p)) {
                 paths.insert(p)
+            }
+        }
+    }
+    if ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PLIST"] != nil {
+        if let testArr = dict["test_connected_folders"] as? [String] {
+            for raw in testArr {
+                let p = canonicalPath(raw)
+                if isAllowedMountRoot(p), (!blockNet || !isNetworkVolumePath(p)) {
+                    paths.insert(p)
+                }
+            }
+        }
+        if let byAcct = dict["test_connected_folders_by_account"] as? [String: [String]] {
+            let lists: [[String]]
+            if let alias = activeUserAlias, !alias.isEmpty {
+                lists = byAcct[alias].map { [$0] } ?? []
+            } else {
+                lists = Array(byAcct.values)
+            }
+            for arr in lists {
+                for raw in arr {
+                    let p = canonicalPath(raw)
+                    if isAllowedMountRoot(p), (!blockNet || !isNetworkVolumePath(p)) {
+                        paths.insert(p)
+                    }
+                }
             }
         }
     }
@@ -1772,29 +1960,51 @@ if cmd == "resolve-mount" {
     let absDir = canonicalPath(targetDir)
     let activeUserAlias = resolveActiveUserAlias()
     let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
+    let otherAccounts = findOtherAccountsWithFolder(targetCanonical: absDir, excludeAlias: activeUserAlias)
+    let networkFolders = detectNetworkMountedFolders(activeUserAlias: activeUserAlias)
     if let best = findBestConnectedRoot(targetCanonical: absDir, roots: connected) {
         let mode = (best == absDir) ? "exact" : "parent"
+        var msg = mode == "exact" ? "目标目录已直接连接" : "已命中预连父目录：\(best)"
+        if isNetworkVolumePath(best) {
+            msg += "；检测到该路径位于网络共享卷，在网络卷上跑测试可能较慢或出现锁冲突，建议优先使用本地 SSD"
+        }
         emitAndExit(JSONResult(
             ok: true,
             code: 0,
-            message: mode == "exact" ? "目标目录已直接连接" : "已命中预连父目录：\(best)",
+            message: msg,
             folder_mode: mode,
             mount_dir: best,
             target_dir: absDir,
             connected_folders: connected,
             active_user_alias: activeUserAlias,
+            other_accounts_with_dir: otherAccounts.isEmpty ? nil : otherAccounts,
+            network_mounted_folders: networkFolders.isEmpty ? nil : networkFolders,
             recommended_roots: recommendedRootsStatus(connected: connected)
         ))
     }
+    var hints: [String] = []
+    if !otherAccounts.isEmpty {
+        let acctsStr = otherAccounts.joined(separator: "、")
+        hints.append("其他已登录账号（\(acctsStr)）已绑定该目录，可在 Gemini.app 中切换账号或在当前账号重新添加")
+    }
+    if !networkFolders.isEmpty {
+        let netStr = networkFolders.joined(separator: "、")
+        hints.append("检测到当前账号绑定了网络共享卷（\(netStr)），在网络卷上跑测试可能较慢或出现锁冲突，建议优先使用本地 SSD")
+    }
+    let unconnectedMsg = hints.isEmpty
+        ? "目标目录不在任何已连接父目录内"
+        : "目标目录不在当前账号已连接父目录内；" + hints.joined(separator: "；")
     emitAndExit(JSONResult(
         ok: true,
         code: 0,
-        message: "目标目录不在任何已连接父目录内",
+        message: unconnectedMsg,
         folder_mode: "unconnected",
         mount_dir: "",
         target_dir: absDir,
         connected_folders: connected,
         active_user_alias: activeUserAlias,
+        other_accounts_with_dir: otherAccounts.isEmpty ? nil : otherAccounts,
+        network_mounted_folders: networkFolders.isEmpty ? nil : networkFolders,
         recommended_roots: recommendedRootsStatus(connected: connected)
     ))
 }
@@ -1968,6 +2178,7 @@ if cmd == "check" {
     let running = getGeminiApp() != nil
     let activeUserAlias = resolveActiveUserAlias()
     let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
+    let networkFolders = detectNetworkMountedFolders(activeUserAlias: activeUserAlias)
     let recStatus = recommendedRootsStatus(connected: connected)
     if !trusted {
         emitAndExit(JSONResult(
@@ -1979,6 +2190,7 @@ if cmd == "check" {
             gemini_installed: installed,
             connected_folders: connected,
             active_user_alias: activeUserAlias,
+            network_mounted_folders: networkFolders.isEmpty ? nil : networkFolders,
             recommended_roots: recStatus
         ))
     }
@@ -1992,6 +2204,7 @@ if cmd == "check" {
         gemini_installed: installed,
         connected_folders: connected,
         active_user_alias: activeUserAlias,
+        network_mounted_folders: networkFolders.isEmpty ? nil : networkFolders,
         recommended_roots: recStatus
     ))
 }
@@ -2067,36 +2280,92 @@ if cmd == "connect-folder" {
     }
     var isDir: ObjCBool = false
     let absDir = canonicalPath(targetDir)
+    let activeUserAlias = resolveActiveUserAlias()
+    let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
+    let otherAccounts = findOtherAccountsWithFolder(targetCanonical: absDir, excludeAlias: activeUserAlias)
+    let networkFolders = detectNetworkMountedFolders(activeUserAlias: activeUserAlias)
+
+    if shouldBlockNetworkMounts() && isNetworkVolumePath(absDir) {
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 13,
+            error: "已启用网络共享卷拦截（GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS=1），拒绝将网络共享卷 \(absDir) 挂载为工作目录；在网络卷上跑测试可能较慢或出现锁冲突，请改用本地 SSD 目录。",
+            folder_mode: "network_mount_blocked",
+            target_dir: absDir,
+            foreground_sec: 0.0,
+            connected_folders: connected,
+            active_user_alias: activeUserAlias,
+            other_accounts_with_dir: otherAccounts.isEmpty ? nil : otherAccounts,
+            network_mounted_folders: networkFolders.isEmpty ? nil : networkFolders
+        ))
+    }
+
     guard FileManager.default.fileExists(atPath: absDir, isDirectory: &isDir), isDir.boolValue else {
         emitAndExit(JSONResult(ok: false, code: 2, error: "目标目录不存在：\(absDir)"))
     }
 
-    let activeUserAlias = resolveActiveUserAlias()
-    let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
+    if !isAllowedMountRoot(absDir) {
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 13,
+            error: "不允许将系统或用户根目录作为挂载目录：\(absDir)，请选择具体的本地项目子目录。",
+            folder_mode: "disallowed_root",
+            target_dir: absDir,
+            foreground_sec: 0.0,
+            connected_folders: connected,
+            active_user_alias: activeUserAlias,
+            other_accounts_with_dir: otherAccounts.isEmpty ? nil : otherAccounts,
+            network_mounted_folders: networkFolders.isEmpty ? nil : networkFolders
+        ))
+    }
+
     if connected.contains(absDir) {
+        var msg = "目录已在 Gemini Connected folders 中，无需重复连接"
+        if isNetworkVolumePath(absDir) {
+            msg += "；检测到该路径位于网络共享卷，在网络卷上跑测试可能较慢或出现锁冲突，建议优先使用本地 SSD"
+        }
         emitAndExit(JSONResult(
             ok: true,
             code: 0,
-            message: "目录已在 Gemini Connected folders 中，无需重复连接",
+            message: msg,
             folder_mode: "already_connected",
             mount_dir: absDir,
             target_dir: absDir,
             foreground_sec: 0.0,
             connected_folders: connected,
-            active_user_alias: activeUserAlias
+            active_user_alias: activeUserAlias,
+            other_accounts_with_dir: otherAccounts.isEmpty ? nil : otherAccounts,
+            network_mounted_folders: networkFolders.isEmpty ? nil : networkFolders
         ))
     }
+
+    var extraHints: [String] = []
+    if !otherAccounts.isEmpty {
+        let acctsStr = otherAccounts.joined(separator: "、")
+        extraHints.append("检测到其他账号（\(acctsStr)）已绑定该目录，可切回已绑定账号，或在当前账号运行 `connect-folder --guided --dir \(absDir)` 引导绑定")
+    } else {
+        extraHints.append("可运行 `connect-folder --guided --dir \(absDir)` 引导绑定")
+    }
+    if isNetworkVolumePath(absDir) {
+        extraHints.append("检测到目标路径位于网络共享卷，在网络卷上跑测试可能较慢或出现锁冲突，建议优先使用本地 SSD")
+    } else if !networkFolders.isEmpty {
+        let netStr = networkFolders.joined(separator: "、")
+        extraHints.append("检测到当前账号绑定了网络共享卷（\(netStr)），在网络卷上跑测试可能较慢或出现锁冲突，建议优先使用本地 SSD")
+    }
+    let hintJoined = extraHints.joined(separator: "；")
 
     // 为彻底避免前景抢占与窗口抬升，不再在代码内拉起 NSOpenPanel 强制切前台
     emitAndExit(JSONResult(
         ok: false,
         code: 13,
-        error: "目录 \(absDir) 尚未加入 Gemini「已连接的文件夹」。为防止切前台与窗口浮起，已禁用自动弹 NSOpenPanel；请手动在 Gemini「设置 -> 已连接的文件夹」添加 \(absDir) 一次，随后执行 `gemini-app-run prepare-pool --dir \(absDir)` 即可全程纯后台零弹窗派活。",
+        error: "目录 \(absDir) 尚未加入 Gemini「已连接的文件夹」。为防止切前台与窗口浮起，已禁用自动弹 NSOpenPanel；\(hintJoined)，或手动在 Gemini「设置 -> 已连接的文件夹」添加 \(absDir) 一次，随后执行 `gemini-app-run prepare-pool --dir \(absDir)` 即可全程纯后台零弹窗派活。",
         folder_mode: "unconnected",
         target_dir: absDir,
         foreground_sec: 0.0,
         connected_folders: connected,
-        active_user_alias: activeUserAlias
+        active_user_alias: activeUserAlias,
+        other_accounts_with_dir: otherAccounts.isEmpty ? nil : otherAccounts,
+        network_mounted_folders: networkFolders.isEmpty ? nil : networkFolders
     ))
 }
 

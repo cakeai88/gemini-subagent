@@ -1,4 +1,4 @@
-"""gemini-subagent 统一 CLI 入口（login / doctor / mcp-serve / mcp-config / dispatch / fanout / pipeline）。"""
+"""gemini-subagent 统一 CLI 入口（login / bind-folder / doctor / mcp-serve / mcp-config / dispatch / fanout / pipeline）。"""
 
 from __future__ import annotations
 
@@ -173,6 +173,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_pipe.add_argument("--max-repair-rounds", type=int, default=2)
     p_pipe.add_argument("--allow-dirty", action="store_true")
     p_pipe.add_argument("--json", action="store_true", dest="as_json")
+
+    # bind-folder
+    p_bind = sub.add_parser(
+        "bind-folder",
+        help="macOS Gemini.app 一键剪贴板引导绑定项目目录（零弹窗、不抢鼠标，自动推荐安全父级工作区）",
+    )
+    p_bind.add_argument("--dir", required=True, help="目标项目目录路径")
+    p_bind.add_argument(
+        "--wait-sec",
+        type=float,
+        default=120.0,
+        help="等待在 Gemini.app 手动完成绑定的超时秒数（默认 120 秒）",
+    )
+    p_bind.add_argument(
+        "--exact",
+        action="store_true",
+        help="强制仅绑定精确项目目录，不自动推荐父级工作区目录",
+    )
+    p_bind.add_argument("--json", action="store_true", dest="as_json")
 
     # doctor
     p_doc = sub.add_parser("doctor", help="全栈双通道健康诊断")
@@ -492,6 +511,70 @@ def _run_login(
         return 1
 
 
+def _run_bind_folder(
+    args: argparse.Namespace,
+    *,
+    platform_name: str | None = None,
+    guided_connect_fn: Any = None,
+) -> int:
+    eff_platform = platform_name or sys.platform
+    as_json = bool(getattr(args, "as_json", False))
+    if eff_platform != "darwin":
+        payload = {
+            "ok": False,
+            "code": 1,
+            "error_code": "ERR_DESKTOP_MACOS_ONLY",
+            "error_message": f"ERR_DESKTOP_MACOS_ONLY: bind-folder 仅支持 macOS + Gemini.app（当前平台: {eff_platform}）",
+            "hint": "Windows 与 Linux 宿主请直接使用 Cloud 通道，无需绑定 Gemini.app 目录。",
+            "platform": eff_platform,
+        }
+        if as_json:
+            _emit(payload, True)
+        else:
+            print(f"[gemini-subagent][ERROR] {payload['error_message']}", file=sys.stderr)
+            print(f"  -> {payload['hint']}", file=sys.stderr)
+        return 1
+
+    from ..desktop import runner as desktop_runner
+
+    connect_fn = guided_connect_fn or desktop_runner.guided_connect_folder
+    wait_sec = float(getattr(args, "wait_sec", 120.0))
+    auto_root = not bool(getattr(args, "exact", False))
+    res = connect_fn(
+        Path(args.dir),
+        wait_sec=wait_sec,
+        auto_root=auto_root,
+        emit_guidance=not as_json,
+    )
+    if not isinstance(res, dict):
+        res = {"ok": False, "code": 13, "error_code": "ERR_BIND_FAILED", "error": "invalid_bind_result"}
+    if not res.get("ok") and res.get("error") and "error_message" not in res:
+        res["error_message"] = str(res["error"])
+
+    if as_json:
+        _emit(res, True)
+    elif res.get("ok"):
+        acct = res.get("active_user_alias") or "default"
+        if res.get("already_connected"):
+            print(
+                f"[gemini-subagent] 目录已连接（账号={acct}，"
+                f"mode={res.get('folder_mode', '')}，mount={res.get('mount_dir', '')}）"
+            )
+        else:
+            print(
+                f"[gemini-subagent] 目录绑定成功（账号={acct}，"
+                f"mode={res.get('folder_mode', '')}，mount={res.get('mount_dir', '')}，"
+                f"轮询={res.get('polls', 0)}次）"
+            )
+    else:
+        print(
+            f"[gemini-subagent][ERROR] {res.get('error_code', 'ERR_BIND_FAILED')}: "
+            f"{res.get('error_message') or res.get('error') or '目录绑定失败'}",
+            file=sys.stderr,
+        )
+    return 0 if res.get("ok") else 1
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -502,6 +585,10 @@ def main(
 
     if args.command == "login":
         return _run_login(args)
+
+    if args.command == "bind-folder":
+        eff_platform = router.platform if router is not None else sys.platform
+        return _run_bind_folder(args, platform_name=eff_platform)
 
     if args.command == "mcp-config":
         cfg = build_mcp_config(client=args.client)

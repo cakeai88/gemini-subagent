@@ -34,8 +34,8 @@ import subprocess
 import sys
 import tempfile
 import time
-
 from pathlib import Path
+from typing import Any
 
 try:
     import fcntl
@@ -113,6 +113,493 @@ def _default_parent_roots() -> list[str]:
 
 # 默认推荐父目录（可通过 GEMINI_APP_RUN_PARENT_ROOTS 覆盖）
 DEFAULT_PARENT_ROOTS = _default_parent_roots()
+
+NETWORK_FS_TYPES = frozenset(
+    {
+        "smbfs",
+        "nfs",
+        "nfs4",
+        "afpfs",
+        "cifs",
+        "webdav",
+        "sshfs",
+        "fuse.sshfs",
+        "osxfuse_sshfs",
+        "ftpfs",
+        "ncpfs",
+        "fuse.rclone",
+    }
+)
+_NETWORK_MOUNT_PREFIXES = (
+    "/mnt/nas",
+    "/mnt/smb",
+    "/mnt/nfs",
+    "/mnt/cifs",
+    "/net",
+    "/Network",
+)
+_NETWORK_URI_SCHEMES = ("smb://", "nfs://", "afp://", "cifs://", "webdav://")
+_MOUNT_LINE_RE = re.compile(r"^.+? on (/.*) \(([^,)]+)")
+
+
+def is_block_network_mounts_enabled() -> bool:
+    """检查用户是否显式开启了网络卷硬拦截开关。"""
+    for env_key in ("GEMINI_SUBAGENT_BLOCK_NETWORK_MOUNTS", "GEMINI_APP_RUN_BLOCK_NETWORK_MOUNTS"):
+        raw = os.environ.get(env_key, "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
+def _detect_mount_fstype(canon_path: str) -> tuple[str, str]:
+    """只读解析当前系统挂载表，返回命中路径最长前缀的 (mount_point, fstype)，绝不触发网络卷磁盘 I/O。"""
+    if not canon_path or not canon_path.startswith("/"):
+        return "", ""
+    entries: list[tuple[str, str]] = []
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["/sbin/mount"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    m = _MOUNT_LINE_RE.match(line.strip())
+                    if m:
+                        entries.append((m.group(1), m.group(2).strip().lower()))
+        except Exception:
+            return "", ""
+    elif sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/mounts").read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) >= 3:
+                    mp = parts[1].replace("\\040", " ")
+                    entries.append((mp, parts[2].strip().lower()))
+        except OSError:
+            return "", ""
+    else:
+        return "", ""
+
+    best_mp = ""
+    best_fs = ""
+    for mp, fs in entries:
+        mp_norm = "/" if mp == "/" else mp.rstrip("/")
+        if mp_norm == "/":
+            matched = True
+        else:
+            matched = canon_path == mp_norm or canon_path.startswith(mp_norm + "/")
+        if matched and len(mp_norm) > len(best_mp):
+            best_mp = mp_norm
+            best_fs = fs
+    return best_mp, best_fs
+
+
+def is_network_mount_path(path_str: str, *, mount_fstype_fn: Any = None) -> tuple[bool, str]:
+    """识别网络挂载卷（SMB / NFS / AFP / CIFS / 常见网络挂载根），不误伤本地外接 SSD（如 /Volumes/MySSD）。"""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return False, ""
+    lower_raw = raw.lower()
+    if any(lower_raw.startswith(scheme) for scheme in _NETWORK_URI_SCHEMES):
+        return True, f"路径使用网络共享协议 ({raw})"
+    if (raw.startswith("//") and not raw.startswith("///")) or raw.startswith("\\\\"):
+        return True, f"路径指向网络共享目录 ({raw})"
+
+    expanded = os.path.expanduser(raw)
+    norm_path = os.path.normpath(os.path.abspath(expanded))
+    canon_path = os.path.realpath(expanded)
+    for candidate in (norm_path, canon_path):
+        for prefix in _NETWORK_MOUNT_PREFIXES:
+            if candidate == prefix or candidate.startswith(prefix + "/"):
+                return True, f"路径位于网络挂载目录 ({prefix})"
+
+    if mount_fstype_fn is not None:
+        try:
+            fstype = str(mount_fstype_fn(canon_path) or "").strip().lower()
+        except Exception:
+            fstype = ""
+        if fstype in NETWORK_FS_TYPES:
+            return True, f"文件系统类型为网络卷 ({fstype})"
+        return False, ""
+
+    mp, fstype = _detect_mount_fstype(canon_path)
+    if fstype in NETWORK_FS_TYPES:
+        return True, f"路径位于网络挂载卷 ({mp}, {fstype})"
+    return False, ""
+
+
+def is_forbidden_mount_path(
+    path_str: str,
+    *,
+    block_network_mounts: bool | None = None,
+    mount_fstype_fn: Any = None,
+) -> tuple[bool, str]:
+    """校验目录是否禁止挂载。
+
+    默认仅硬拦截高危系统根目录（/、$HOME、/Applications、/System、/Library、/tmp、/private/tmp），
+    放行本地外接高速 SSD（如 /Volumes/WorkSSD/...）；当显式开启网络卷拦截环境变量时才硬拦截网络卷。
+    """
+    raw = str(path_str or "").strip()
+    if not raw:
+        return True, "挂载目录路径不能为空。"
+
+    expanded = os.path.expanduser(raw)
+    norm_path = os.path.normpath(os.path.abspath(expanded))
+    canon_path = os.path.realpath(expanded)
+
+    home_norm = os.path.normpath(os.path.abspath(str(Path.home())))
+    home_canon = os.path.realpath(home_norm)
+    high_risk_roots = {
+        "/": "根目录 (/) 范围过大，禁止直接挂载给 Gemini.app。",
+        home_norm: "用户主目录 ($HOME) 包含凭据与系统配置，禁止直接挂载，请改绑具体项目或父工作目录。",
+        home_canon: "用户主目录 ($HOME) 包含凭据与系统配置，禁止直接挂载，请改绑具体项目或父工作目录。",
+        "/Applications": "系统应用目录 (/Applications) 禁止直接挂载。",
+        "/System": "系统核心目录 (/System) 禁止直接挂载。",
+        "/Library": "系统资源库目录 (/Library) 禁止直接挂载。",
+        "/Volumes": "系统卷挂载总目录 (/Volumes) 禁止直接挂载，请改绑具体磁盘内的项目或工作区目录。",
+        "/tmp": "系统共享临时根目录 (/tmp) 禁止直接挂载，请指定独立子目录。",
+        "/private/tmp": "系统共享临时根目录 (/private/tmp) 禁止直接挂载，请指定独立子目录。",
+    }
+    for candidate in (norm_path, canon_path):
+        if candidate in high_risk_roots:
+            return True, high_risk_roots[candidate]
+
+    should_block_net = (
+        is_block_network_mounts_enabled()
+        if block_network_mounts is None
+        else bool(block_network_mounts)
+    )
+    if should_block_net:
+        is_net, net_reason = is_network_mount_path(raw, mount_fstype_fn=mount_fstype_fn)
+        if is_net:
+            return True, f"已启用网络卷拦截开关，拒绝绑定网络挂载路径：{net_reason}"
+
+    return False, ""
+
+
+def _extract_network_mounted_folders(data: dict) -> list[str]:
+    """读取 resolve-mount / check 返回的网络挂载目录列表（兼容旧字段 nas_connected_folders）。"""
+    raw = data.get("network_mounted_folders")
+    if raw is None:
+        raw = data.get("nas_connected_folders")
+    if not isinstance(raw, list):
+        return []
+    return [str(x).strip() for x in raw if str(x).strip()]
+
+
+def _extract_other_accounts_with_dir(data: dict) -> list[Any]:
+    """读取已绑定目标目录的其他账号列表。"""
+    raw = data.get("other_accounts_with_dir")
+    if not isinstance(raw, list):
+        return []
+    return list(raw)
+
+
+def _format_other_account_aliases(items: list[Any]) -> list[str]:
+    """将 other_accounts_with_dir 规范化为可读账号别名列表（兼容字符串或对象格式）。"""
+    aliases: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            alias = str(item.get("user_alias") or item.get("account") or "").strip()
+            if alias and alias not in aliases:
+                aliases.append(alias)
+        else:
+            alias = str(item or "").strip()
+            if alias and alias not in aliases:
+                aliases.append(alias)
+    return aliases
+
+
+def copy_text_to_clipboard(text: str) -> tuple[bool, str]:
+    """将路径写入剪贴板（macOS 默认使用 pbcopy）。"""
+    if sys.platform == "darwin":
+        pbcopy = shutil.which("pbcopy") or "/usr/bin/pbcopy"
+        try:
+            proc = subprocess.run(
+                [pbcopy],
+                input=text,
+                text=True,
+                capture_output=True,
+                timeout=5.0,
+            )
+            if proc.returncode == 0:
+                return True, "pbcopy"
+            return False, (proc.stderr or "").strip() or f"pbcopy exit {proc.returncode}"
+        except Exception as exc:
+            return False, str(exc)
+    return False, f"unsupported_platform:{sys.platform}"
+
+
+_NON_PROMOTABLE_PARENT_DIRS = frozenset(
+    {
+        "/",
+        "/Volumes",
+        "/Users",
+        "/home",
+        "/mnt",
+        "/var",
+        "/private",
+        "/private/var",
+        "/opt",
+        "/usr",
+        "/etc",
+        *_NETWORK_MOUNT_PREFIXES,
+    }
+)
+
+
+def suggest_bind_root(target_dir: Path | str) -> dict[str, Any]:
+    """智能推断最适合一次性绑定的目录（优先安全父级工作区，高危或顶层挂载父目录自动退回单项目）。"""
+    raw = str(target_dir)
+    target = Path(raw).expanduser().resolve(strict=False)
+    target_str = str(target)
+    parent = target.parent
+    parent_str = str(parent)
+    norm_target = os.path.normpath(os.path.abspath(os.path.expanduser(raw)))
+    parent_norm = str(Path(norm_target).parent)
+
+    parent_forbidden = (
+        is_forbidden_mount_path(parent_str)[0]
+        or is_forbidden_mount_path(parent_norm)[0]
+    )
+    can_promote_parent = (
+        parent != target
+        and not parent_forbidden
+        and parent != Path("/Volumes")
+        and parent_str not in _NON_PROMOTABLE_PARENT_DIRS
+        and parent_norm not in _NON_PROMOTABLE_PARENT_DIRS
+    )
+    if can_promote_parent:
+        return {
+            "suggested_root": parent_str,
+            "scope": "workspace_parent",
+            "target_dir": target_str,
+            "alternatives": [target_str],
+            "reason": (
+                f"推荐绑定父级工作区目录 {parent_str}：绑定该父级工作区后，"
+                "日后切到同目录下任意新项目均自动复用，无需再次手动绑定。"
+            ),
+        }
+    return {
+        "suggested_root": target_str,
+        "scope": "single_project",
+        "target_dir": target_str,
+        "alternatives": [],
+        "reason": (
+            f"父目录 {parent_str} 属于系统根目录或顶层挂载目录，"
+            f"为保障安全最小化授权范围，自动选择绑定项目目录本身 {target_str}。"
+        ),
+    }
+
+
+def guided_connect_folder(
+    target: Path,
+    *,
+    wait_sec: float = 120.0,
+    poll_interval: float = 0.5,
+    auto_root: bool = True,
+    resolve_fn: Any = None,
+    copy_fn: Any = None,
+    sleep_fn: Any = None,
+    now_fn: Any = None,
+    emit_guidance: bool = True,
+) -> dict[str, Any]:
+    """一键剪贴板引导绑定（零弹窗、不碰鼠标、纯只读轮询收敛；默认智能推荐安全父级工作区）。"""
+    raw_target = str(target)
+    forbidden, reason = is_forbidden_mount_path(raw_target)
+    if forbidden:
+        return {
+            "ok": False,
+            "code": 13,
+            "error_code": "ERR_FORBIDDEN_MOUNT_PATH",
+            "error": reason,
+            "target_dir": raw_target,
+        }
+
+    target_path = Path(target).expanduser().resolve(strict=False)
+    target_str = str(target_path)
+    suggestion = suggest_bind_root(target_path)
+    if auto_root:
+        bind_root_str = str(suggestion["suggested_root"])
+        bind_scope = str(suggestion["scope"])
+        alternatives = list(suggestion.get("alternatives") or [])
+    else:
+        bind_root_str = target_str
+        bind_scope = "single_project"
+        alternatives = (
+            [str(suggestion["suggested_root"])]
+            if suggestion["suggested_root"] != target_str
+            else []
+        )
+
+    is_net_target, _net_reason = is_network_mount_path(raw_target)
+
+    def _default_resolve(p: Path) -> dict[str, Any]:
+        rc, data = run_helper_json(["resolve-mount", "--dir", str(p)])
+        if rc != 0 and not data.get("ok"):
+            data.setdefault("ok", False)
+            data.setdefault("code", rc)
+        return data
+
+    resolver = resolve_fn or _default_resolve
+    sleeper = sleep_fn or time.sleep
+    clock = now_fn or time.monotonic
+
+    initial = resolver(target_path) or {}
+    init_mode = str(initial.get("folder_mode") or "unconnected")
+    active_user_alias = str(initial.get("active_user_alias") or "").strip()
+    other_accounts = _extract_other_accounts_with_dir(initial)
+    net_folders = _extract_network_mounted_folders(initial)
+    if is_net_target and target_str not in net_folders:
+        net_folders.append(target_str)
+    net_warning = (
+        f"检测到网络挂载目录 ({', '.join(net_folders)})，建议优先使用本地 SSD 目录以获得最佳性能与稳定性。"
+        if net_folders
+        else ""
+    )
+
+    if init_mode in ("exact", "parent"):
+        mount_dir = str(initial.get("mount_dir") or target_str)
+        return {
+            "ok": True,
+            "code": 0,
+            "already_connected": True,
+            "bound": False,
+            "folder_mode": init_mode,
+            "mount_dir": mount_dir,
+            "target_dir": target_str,
+            "suggested_bind_root": bind_root_str,
+            "bind_scope": bind_scope,
+            "alternatives": alternatives,
+            "active_user_alias": active_user_alias,
+            "other_accounts_with_dir": other_accounts,
+            "network_mounted_folders": net_folders,
+            "network_mount_warning": net_warning,
+            "polls": 0,
+        }
+
+    clipboard_copied = False
+    clipboard_note = ""
+    if copy_fn is not None:
+        try:
+            copy_res = copy_fn(bind_root_str)
+            if isinstance(copy_res, tuple):
+                clipboard_copied = bool(copy_res[0])
+                clipboard_note = str(copy_res[1]) if len(copy_res) > 1 else ""
+            elif copy_res is None:
+                clipboard_copied = True
+            else:
+                clipboard_copied = bool(copy_res)
+        except Exception as exc:
+            clipboard_copied = False
+            clipboard_note = str(exc)
+    else:
+        clipboard_copied, clipboard_note = copy_text_to_clipboard(bind_root_str)
+
+    other_aliases = _format_other_account_aliases(other_accounts)
+    acct_desc = active_user_alias or "当前激活账号"
+    other_account_hint = (
+        f"当前激活账号 {acct_desc} 尚未连接该目录，账号 {', '.join(other_aliases)} 已绑定；"
+        f"可切回 {', '.join(other_aliases)}，或按以下步骤为 {acct_desc} 完成绑定。"
+        if other_aliases
+        else ""
+    )
+    scope_note = (
+        f"（已智能推荐父级工作区 {bind_root_str}，绑定后同目录下任意新项目均可自动复用；如需仅授权当前目录可加 --exact）"
+        if bind_scope == "workspace_parent" and bind_root_str != target_str
+        else ""
+    )
+    guidance_steps = [
+        "1. 在 Gemini.app 打开「设置 -> 已连接的文件夹」，点击添加文件夹按钮。",
+        f"2. 在系统目录选择框中按 Cmd+Shift+G，再按 Cmd+V 粘贴路径（{bind_root_str}）并按回车。",
+        "3. 点击确认允许访问；本工具正每 0.5 秒只读轮询绑定结果（零弹窗、不碰鼠标），完成后自动返回。",
+    ]
+
+    if emit_guidance:
+        if other_account_hint:
+            eprint(f"[gemini-app-run] 提示：{other_account_hint}")
+        if net_warning:
+            eprint(f"[gemini-app-run] 告警：{net_warning}")
+        clip_status = "已自动复制到剪贴板" if clipboard_copied else f"剪贴板写入未就绪（{clipboard_note}），请手动复制路径"
+        eprint(f"[gemini-app-run] 推荐绑定目录：{bind_root_str}（{clip_status}）{scope_note}")
+        for step_line in guidance_steps:
+            eprint(f"  {step_line}")
+
+    start_ts = float(clock())
+    deadline = start_ts + max(0.0, float(wait_sec))
+    step_sec = max(0.0, float(poll_interval))
+    polls = 0
+    latest_user = active_user_alias
+    latest_other = other_accounts
+    latest_net = net_folders
+
+    while True:
+        now_ts = float(clock())
+        remaining = deadline - now_ts
+        if remaining <= 0.0:
+            break
+        sleep_dur = min(step_sec, remaining) if step_sec > 0.0 else 0.0
+        sleeper(sleep_dur)
+        polls += 1
+        cur = resolver(target_path) or {}
+        cur_mode = str(cur.get("folder_mode") or "unconnected")
+        latest_user = str(cur.get("active_user_alias") or latest_user or "").strip()
+        cur_other = _extract_other_accounts_with_dir(cur)
+        if cur_other:
+            latest_other = cur_other
+        cur_net = _extract_network_mounted_folders(cur)
+        if cur_net:
+            latest_net = cur_net
+            if is_net_target and target_str not in latest_net:
+                latest_net.append(target_str)
+        if cur_mode in ("exact", "parent"):
+            mount_dir = str(cur.get("mount_dir") or bind_root_str)
+            return {
+                "ok": True,
+                "code": 0,
+                "bound": True,
+                "already_connected": False,
+                "folder_mode": cur_mode,
+                "mount_dir": mount_dir,
+                "target_dir": target_str,
+                "suggested_bind_root": bind_root_str,
+                "bind_scope": bind_scope,
+                "alternatives": alternatives,
+                "active_user_alias": latest_user,
+                "clipboard_copied": clipboard_copied,
+                "other_accounts_with_dir": latest_other,
+                "network_mounted_folders": latest_net,
+                "network_mount_warning": net_warning,
+                "other_account_hint": other_account_hint,
+                "guidance_steps": guidance_steps,
+                "polls": polls,
+            }
+
+    return {
+        "ok": False,
+        "code": 13,
+        "error_code": "ERR_BIND_TIMEOUT",
+        "error": f"等待在 Gemini.app 绑定目录超时（已等待 {wait_sec:.1f}s，轮询 {polls} 次）：{bind_root_str}",
+        "bound": False,
+        "already_connected": False,
+        "folder_mode": "unconnected",
+        "mount_dir": "",
+        "target_dir": target_str,
+        "suggested_bind_root": bind_root_str,
+        "bind_scope": bind_scope,
+        "alternatives": alternatives,
+        "active_user_alias": latest_user,
+        "clipboard_copied": clipboard_copied,
+        "other_accounts_with_dir": latest_other,
+        "network_mounted_folders": latest_net,
+        "network_mount_warning": net_warning,
+        "other_account_hint": other_account_hint,
+        "guidance_steps": guidance_steps,
+        "polls": polls,
+    }
 # 依据: 继承原默认等待上限; 实测: 常规任务 0.5-15 分钟完成; 未验证: 超大任务由调用方传 --timeout 覆盖
 DEFAULT_TIMEOUT_MIN = 15.0
 # 依据: 平衡结果落盘响应延迟与磁盘轮询开销; 实测: 2s 轮询 CPU 占用可忽略; 未验证: 15 并发下 2s 轮询无瓶颈
@@ -1518,13 +2005,13 @@ def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool
 
 
 def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -> int:
-    """每个挂载目录最多保留 K 个空闲对话，多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏）；活跃 busy 与保留期内对话不动。"""
+    """按 (user_alias, mount_dir) 独立裁剪空闲槽位，每个账号每个挂载目录最多保留 K 个空闲对话，互不误杀；活跃 busy 与保留期内对话不动。"""
     limit = get_max_idle_convs_per_mount() if max_idle_per_mount is None else max(MIN_IDLE_CONVS_PER_MOUNT, int(max_idle_per_mount))
     convs = pool.get("conversations")
     if not isinstance(convs, dict) or len(convs) <= limit:
         return 0
     now = time.time()
-    by_mount: dict[str, list[tuple[int, float, int, str]]] = {}
+    by_account_mount: dict[tuple[str, str], list[tuple[int, float, int, str]]] = {}
     for cid, entry in list(convs.items()):
         if not isinstance(entry, dict):
             continue
@@ -1536,19 +2023,20 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
                 continue
         except (ValueError, TypeError):
             pass
+        user_key = str(entry.get("user_alias") or "").strip()
         mount_raw = entry.get("mount_dir") or ""
         mount_key = os.path.realpath(mount_raw) if mount_raw else ""
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "")
         healthy = (last_done is not False) and (last_outcome in ("", "done"))
-        by_mount.setdefault(mount_key, []).append((
+        by_account_mount.setdefault((user_key, mount_key), []).append((
             0 if healthy else 1,
             -float(entry.get("last_used_ts") or 0.0),
             int(entry.get("turns") or 0),
             cid,
         ))
     pruned = 0
-    for entries in by_mount.values():
+    for entries in by_account_mount.values():
         if len(entries) <= limit:
             continue
         entries.sort()
@@ -1612,23 +2100,27 @@ def classify_pool_slots(
     mount_dir: str,
     now_ts: float | None = None,
     unfinished_convs: set[str] | None = None,
+    user_alias: str | None = None,
 ) -> dict:
-    """统一槽位分类器与惰性租约清理（Lazy Lease GC）。
+    """统一槽位分类器与惰性租约清理（Lazy Lease GC，支持按 user_alias 严格账号隔离）。
 
-    将属于目标 mount_dir 的会话槽位严格划分为 4 个正交集合：
+    将属于目标 mount_dir 的会话槽位严格划分为正交集合：
     - usable_idle_ids: 可立即派发的健康空闲槽位（按 (turns, last_used_ts) 升序）
     - busy_ids: status == "busy" 且 pid_alive(busy_pid) 的槽位
     - reserved_ids: status == "idle" 且仍在有效保留期 (now_ts < reserved_until <= now_ts + 86400) 内的槽位
     - unhealthy_idle_ids: 因 last_done is False、last_outcome 非空且非 "done" 或在 unfinished_convs 中被排除的槽位
+    - other_account_ids: 指定 user_alias 时，归属于其他非空 user_alias 的槽位（严禁跨账号复用）
     """
     mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
     now = float(time.time() if now_ts is None else now_ts)
     unfinished = _latest_task_unfinished_conv_ids() if unfinished_convs is None else set(unfinished_convs)
+    target_alias = str(user_alias or "").strip()
 
     usable_candidates: list[tuple[int, float, str]] = []
     busy_ids: list[str] = []
     reserved_ids: list[str] = []
     unhealthy_idle_ids: list[str] = []
+    other_account_ids: list[str] = []
     excluded: set[str] = set()
     reasons: dict[str, int] = {}
     mutated = False
@@ -1644,6 +2136,14 @@ def classify_pool_slots(
         emount = os.path.realpath(str(emount_raw)) if emount_raw else ""
         same_mount = bool(mount_canon and emount == mount_canon)
         other_mount = bool(emount and mount_canon and emount != mount_canon)
+
+        entry_alias = str(entry.get("user_alias") or "").strip()
+        if target_alias and entry_alias and entry_alias != target_alias:
+            excluded.add(cid)
+            if same_mount:
+                other_account_ids.append(cid)
+                reasons["other_account"] = reasons.get("other_account", 0) + 1
+            continue
 
         status = str(entry.get("status") or "idle")
         try:
@@ -1715,26 +2215,34 @@ def classify_pool_slots(
     busy_ids.sort()
     reserved_ids.sort()
     unhealthy_idle_ids.sort()
+    other_account_ids.sort()
     excluded_reasons = {k: v for k, v in reasons.items() if v > 0}
 
     return {
         "mount_dir": mount_canon,
+        "user_alias": target_alias,
         "usable_idle_ids": usable_idle_ids,
         "busy_ids": busy_ids,
         "reserved_ids": reserved_ids,
         "unhealthy_idle_ids": unhealthy_idle_ids,
+        "other_account_ids": other_account_ids,
+        "other_account_count": len(other_account_ids),
         "excluded_ids": sorted(excluded),
         "excluded_reasons": excluded_reasons,
         "mutated": mutated,
     }
 
 
-def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], list[str]]:
+def pool_candidates_for_mount(
+    pool: dict,
+    mount_dir: str,
+    user_alias: str | None = None,
+) -> tuple[list[str], list[str]]:
     """返回 (preferred_idle_conv_ids, excluded_conv_ids)。
-    - preferred: 属于 mount_dir、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
-    - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir 的会话。
+    - preferred: 属于 mount_dir（且匹配 user_alias）、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
+    - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、归属其他账号、或登记为其他 mount_dir 的会话。
     """
-    classified = classify_pool_slots(pool, mount_dir)
+    classified = classify_pool_slots(pool, mount_dir, user_alias=user_alias)
     return classified["usable_idle_ids"], classified["excluded_ids"]
 
 
@@ -1828,6 +2336,7 @@ def dispatch_new_conversation_locked(
     conv_title: str = "",
     app_tag: str = "",
     model: str = "",
+    user_alias: str = "",
 ) -> tuple[int, dict, str]:
     """在 dispatch.lock 保护下排除所有已知旧会话并强制改开新对话重派一次。"""
     ensure_state_dirs()
@@ -1851,11 +2360,13 @@ def dispatch_new_conversation_locked(
         if code == 0 and resp.get("ok"):
             new_cid = resp.get("conv_id") or ""
             actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
+            eff_user_alias = str(resp.get("active_user_alias") or user_alias or "").strip()
             if new_cid:
                 convs = pool.setdefault("conversations", {})
                 prev_turns = int((convs.get(new_cid) or {}).get("turns") or 0)
                 convs[new_cid] = {
                     "mount_dir": actual_mount_now,
+                    "user_alias": eff_user_alias,
                     "status": "busy",
                     "busy_pid": my_pid,
                     "task_id": task_id,
@@ -1910,6 +2421,9 @@ def cmd_check(_args) -> int:
         if rec:
             parts = [f"{k}({'已连' if v else '未连'})" for k, v in sorted(rec.items())]
             print(f"  推荐父目录: {', '.join(parts)}")
+        net_folders = _extract_network_mounted_folders(data)
+        if net_folders:
+            print(f"  网络挂载告警: {', '.join(net_folders)}（建议优先使用本地 SSD 目录）")
         return 0
     eprint(f"检查未通过（退出码 {code}）：{data.get('error', '未知错误')}")
     return code if code != 0 else 1
@@ -2205,6 +2719,16 @@ def cmd_resolve_mount(args) -> int:
     print(f"目标目录: {data.get('target_dir', target)}")
     print(f"匹配方式: {mode}")
     print(f"挂载目录: {mount_dir or '（无，需先预连父目录）'}")
+    other_aliases = _format_other_account_aliases(_extract_other_accounts_with_dir(data))
+    if mode == "unconnected" and other_aliases:
+        acct_desc = active_user or "当前激活账号"
+        print(
+            f"多账号提示: 当前激活账号 {acct_desc} 尚未连接该目录，账号 {', '.join(other_aliases)} 已绑定；"
+            f"可切回 {', '.join(other_aliases)} 或运行 `gemini-subagent bind-folder --dir {target}` 引导绑定。"
+        )
+    net_folders = _extract_network_mounted_folders(data)
+    if net_folders:
+        print(f"网络挂载告警: {', '.join(net_folders)}（建议优先使用本地 SSD 目录）")
     return 0
 
 
@@ -2212,13 +2736,80 @@ def cmd_connect_folder(args) -> int:
     if not args.dir:
         eprint("错误：connect-folder 必须指定 --dir <父目录>")
         return 2
-    target = Path(args.dir).expanduser().resolve()
+    as_json = bool(getattr(args, "json", False))
+    raw_dir = str(args.dir)
+    if getattr(args, "guided", False):
+        forbidden, reason = is_forbidden_mount_path(raw_dir)
+        if forbidden:
+            err_payload = {
+                "ok": False,
+                "code": 13,
+                "error_code": "ERR_FORBIDDEN_MOUNT_PATH",
+                "error": reason,
+                "target_dir": raw_dir,
+            }
+            if as_json:
+                print(json.dumps(err_payload, ensure_ascii=False))
+            else:
+                eprint(f"连接被拒绝（退出码 13）：{reason}")
+            return 13
+        target = Path(raw_dir).expanduser().resolve()
+        if not target.exists() or not target.is_dir():
+            err_msg = f"目录不存在或不是文件夹：{target}"
+            if as_json:
+                print(json.dumps({"ok": False, "code": 2, "error": err_msg, "target_dir": str(target)}, ensure_ascii=False))
+            else:
+                eprint(f"错误：{err_msg}")
+            return 2
+        wait_sec = float(getattr(args, "wait_sec", 120.0) if getattr(args, "wait_sec", None) is not None else 120.0)
+        auto_root = not bool(getattr(args, "exact", False))
+        res = guided_connect_folder(
+            target,
+            wait_sec=wait_sec,
+            auto_root=auto_root,
+            emit_guidance=not as_json,
+        )
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False))
+        elif res.get("ok"):
+            if res.get("already_connected"):
+                print(
+                    f"[gemini-app-run] 目录已连接（账号={res.get('active_user_alias') or 'default'}，"
+                    f"mode={res.get('folder_mode', '')}，mount={res.get('mount_dir', '')}）"
+                )
+            else:
+                print(
+                    f"[gemini-app-run] 目录绑定成功（账号={res.get('active_user_alias') or 'default'}，"
+                    f"mode={res.get('folder_mode', '')}，mount={res.get('mount_dir', '')}，轮询={res.get('polls', 0)}次）"
+                )
+        else:
+            eprint(f"引导绑定失败（退出码 {res.get('code', 13)}）：{res.get('error', '未知错误')}")
+        return 0 if res.get("ok") else int(res.get("code") or 13)
+
+    forbidden, reason = is_forbidden_mount_path(raw_dir)
+    if forbidden:
+        err_payload = {
+            "ok": False,
+            "code": 13,
+            "error_code": "ERR_FORBIDDEN_MOUNT_PATH",
+            "error": reason,
+            "target_dir": raw_dir,
+        }
+        if as_json:
+            print(json.dumps(err_payload, ensure_ascii=False))
+        else:
+            eprint(f"连接被拒绝（退出码 13）：{reason}")
+        return 13
+    target = Path(raw_dir).expanduser().resolve()
     if not target.exists() or not target.is_dir():
         eprint(f"错误：目录不存在或不是文件夹：{target}")
         return 2
     ensure_state_dirs()
     with fair_lock("connect-folder", LOCK_PRIORITY_LOW):
         code, data = run_helper_json(["connect-folder", "--dir", str(target)])
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False))
+        return 0 if (code == 0 and data.get("ok")) else (code if code != 0 else 13)
     if code == 0 and data.get("ok"):
         print(
             f"[gemini-app-run] {data.get('message', '连接完成')} "
@@ -2282,8 +2873,10 @@ def cmd_pool_status(_args) -> int:
         if not isinstance(entry, dict):
             continue
         status = str(entry.get("status") or "idle")
+        entry_user = str(entry.get("user_alias") or "").strip() or "legacy"
         parts = [
             f"  - {cid}",
+            f"账号={entry_user}",
             f"挂载={entry.get('mount_dir')}",
             f"状态={status}",
             f"PID={entry.get('busy_pid', 0)}",
@@ -2326,8 +2919,18 @@ def cmd_pool_free(args) -> int:
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
     mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
+    active_user_alias = str(res_mount.get("active_user_alias") or "").strip() if res_code == 0 else ""
+    other_accounts_with_dir = _extract_other_accounts_with_dir(res_mount) if res_code == 0 else []
+    network_mounted_folders = _extract_network_mounted_folders(res_mount) if res_code == 0 else []
 
     if not mount_canon:
+        pool_unconn = load_pool()
+        cls_unconn = classify_pool_slots(
+            pool_unconn,
+            str(target),
+            user_alias=active_user_alias or None,
+        )
+        other_account_count = int(cls_unconn.get("other_account_count", 0))
         payload = {
             "ok": False,
             "free_count": 0,
@@ -2335,26 +2938,50 @@ def cmd_pool_free(args) -> int:
             "busy_count": 0,
             "reserved_count": 0,
             "unhealthy_idle_count": 0,
+            "other_account_count": other_account_count,
             "total_for_mount": 0,
-            "excluded_reasons": {},
+            "excluded_reasons": cls_unconn.get("excluded_reasons", {}),
             "folder_mode": mount_mode,
             "mount_dir": "",
             "target_dir": str(target),
+            "active_user_alias": active_user_alias,
+            "other_accounts_with_dir": other_accounts_with_dir,
+            "network_mounted_folders": network_mounted_folders,
             "free_conv_ids": [],
         }
         if args.json:
             print(json.dumps(payload, ensure_ascii=False))
         else:
-            print(f"idle=0 total=0 mount=(未连接) target={target}")
+            acct_part = f" account={active_user_alias}" if active_user_alias else ""
+            other_part = f" other_account={other_account_count}" if other_account_count > 0 else ""
+            print(f"idle=0 total=0{other_part}{acct_part} mount=(未连接) target={target}")
+            other_aliases = _format_other_account_aliases(other_accounts_with_dir)
+            if other_aliases:
+                acct_desc = active_user_alias or "当前激活账号"
+                print(
+                    f"提示: 当前激活账号 {acct_desc} 尚未连接该目录，账号 {', '.join(other_aliases)} 已绑定；"
+                    f"可切回 {', '.join(other_aliases)}，或运行 `gemini-subagent bind-folder --dir {target}`"
+                    f"（或 `connect-folder --guided --dir {target}`）引导绑定。"
+                )
+            else:
+                print(
+                    f"提示: 可运行 `gemini-subagent bind-folder --dir {target}`"
+                    f"（或 `connect-folder --guided --dir {target}`）引导绑定。"
+                )
+            if network_mounted_folders:
+                print(
+                    f"告警: 检测到网络挂载目录 ({', '.join(network_mounted_folders)})，建议优先使用本地 SSD 目录。"
+                )
         return 1
 
     pool = load_pool()
-    classified = classify_pool_slots(pool, mount_canon)
+    classified = classify_pool_slots(pool, mount_canon, user_alias=active_user_alias or None)
     preferred = classified["usable_idle_ids"]
     free_count = len(preferred)
     busy_count = len(classified["busy_ids"])
     reserved_count = len(classified["reserved_ids"])
     unhealthy_idle_count = len(classified["unhealthy_idle_ids"])
+    other_account_count = int(classified.get("other_account_count", 0))
     total_for_mount = free_count + busy_count + reserved_count + unhealthy_idle_count
     excluded_reasons = classified["excluded_reasons"]
     payload = {
@@ -2364,21 +2991,27 @@ def cmd_pool_free(args) -> int:
         "busy_count": busy_count,
         "reserved_count": reserved_count,
         "unhealthy_idle_count": unhealthy_idle_count,
+        "other_account_count": other_account_count,
         "total_for_mount": total_for_mount,
         "excluded_reasons": excluded_reasons,
         "folder_mode": mount_mode,
         "mount_dir": mount_canon,
         "target_dir": str(target),
+        "active_user_alias": active_user_alias,
+        "other_accounts_with_dir": other_accounts_with_dir,
+        "network_mounted_folders": network_mounted_folders,
         "free_conv_ids": preferred,
     }
     if args.json:
         print(json.dumps(payload, ensure_ascii=False))
     else:
+        acct_part = f" account={active_user_alias}" if active_user_alias else ""
+        other_part = f" other_account={other_account_count}" if other_account_count > 0 else ""
         line = (
             f"idle={free_count} busy={busy_count} reserved={reserved_count} "
-            f"unhealthy={unhealthy_idle_count} total={total_for_mount} mount={mount_canon}"
+            f"unhealthy={unhealthy_idle_count}{other_part} total={total_for_mount}{acct_part} mount={mount_canon}"
         )
-        if free_count == 0 and (reserved_count > 0 or unhealthy_idle_count > 0):
+        if free_count == 0 and (reserved_count > 0 or unhealthy_idle_count > 0 or other_account_count > 0):
             reason_parts = []
             if reserved_count > 0:
                 reason_parts.append(f"reserved_active={reserved_count}(原主人保留期)")
@@ -2386,8 +3019,14 @@ def cmd_pool_free(args) -> int:
                 reason_parts.append(f"unhealthy_last_outcome={unhealthy_idle_count}(上次未完成/不健康)")
             if busy_count > 0:
                 reason_parts.append(f"busy_active={busy_count}(运行中)")
+            if other_account_count > 0:
+                reason_parts.append(f"other_account={other_account_count}(归属其他账号)")
             line += f" | 不可复用原因: {', '.join(reason_parts)}"
         print(line)
+        if network_mounted_folders:
+            print(
+                f"告警: 检测到网络挂载目录 ({', '.join(network_mounted_folders)})，建议优先使用本地 SSD 目录。"
+            )
     return 0 if free_count > 0 else 1
 
 
@@ -2402,6 +3041,8 @@ def cmd_prepare_pool(args) -> int:
     count = max(1, int(args.count or 1))
     target_model = (getattr(args, "model", None) or os.environ.get("GEMINI_APP_RUN_MODEL") or "Neon").strip()
     ensure_state_dirs()
+    rm_code, rm_data = run_helper_json(["resolve-mount", "--dir", str(target)])
+    active_user_alias = str(rm_data.get("active_user_alias") or "").strip() if rm_code == 0 else ""
     created = 0
     for idx in range(count):
         slot_title = f"{target.name or 'repo'} 后台任务槽 #{idx + 1}"[:MAX_CONV_TITLE_CHARS]
@@ -2413,12 +3054,14 @@ def cmd_prepare_pool(args) -> int:
             if code == 0 and data.get("ok"):
                 cid = data.get("conv_id") or ""
                 mount_dir = data.get("mount_dir") or str(target)
+                slot_user_alias = str(data.get("active_user_alias") or active_user_alias or "").strip()
                 if cid:
                     slot_title = f"{Path(mount_dir).name or 'repo'} 后台任务槽 #{idx + 1}"[:MAX_CONV_TITLE_CHARS]
                     pool = load_pool()
                     reap_dead_pool_leases(pool)
                     pool.setdefault("conversations", {})[cid] = {
                         "mount_dir": os.path.realpath(mount_dir),
+                        "user_alias": slot_user_alias,
                         "status": "idle",
                         "busy_pid": 0,
                         "task_id": "",
@@ -2428,7 +3071,8 @@ def cmd_prepare_pool(args) -> int:
                     }
                     save_pool(pool)
                 created += 1
-                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}")
+                acct_note = f" 账号={slot_user_alias}" if slot_user_alias else ""
+                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'}{acct_note} mount={mount_dir}")
             else:
                 eprint(f"预建槽位 {idx + 1}/{count} 失败（退出码 {code}）：{data.get('error', '未知错误')}")
                 return code if code != 0 else 13
@@ -2554,6 +3198,9 @@ def cmd_run(args) -> int:
     )
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
+    active_user_alias = str(res_mount.get("active_user_alias") or "").strip() if res_code == 0 else ""
+    other_accounts_with_dir = _extract_other_accounts_with_dir(res_mount) if res_code == 0 else []
+    network_mounted_folders = _extract_network_mounted_folders(res_mount) if res_code == 0 else []
 
     try:
         task_id, task_dir = create_task_dir(project_dir)
@@ -2610,6 +3257,7 @@ def cmd_run(args) -> int:
         "app_checked_at": "",
         "dir": str(project_dir),
         "mount_dir": mount_dir or str(project_dir),
+        "user_alias": active_user_alias,
         "brief_src": str(brief_src),
         "brief_copy": str(brief_dst),
         "result_path": str(result_path),
@@ -2624,12 +3272,28 @@ def cmd_run(args) -> int:
     # 未命中任何已连接父目录且未显式允许 open-panel：在碰 UI 之前直接快速失败，保证零前台打扰
     if mount_mode == "unconnected" and not allow_open_panel:
         connected = res_mount.get("connected_folders") or []
+        other_aliases = _format_other_account_aliases(other_accounts_with_dir)
+        suggestion = suggest_bind_root(project_dir)
+        acct_hint = ""
+        if other_aliases:
+            acct_desc = active_user_alias or "当前激活账号"
+            acct_hint = (
+                f"当前激活账号 {acct_desc} 尚未连接该目录，账号 {', '.join(other_aliases)} 已绑定；"
+                f"可切回 {', '.join(other_aliases)}，或运行 `gemini-subagent bind-folder --dir {project_dir}` 引导绑定。"
+            )
+        net_hint = (
+            f" 另检测到网络挂载目录 ({', '.join(network_mounted_folders)})，建议优先使用本地 SSD 目录。"
+            if network_mounted_folders
+            else ""
+        )
         err_msg = (
             f"目标目录 {project_dir} 不在任何已连接父目录内（当前已连接 {len(connected)} 个）。"
+            f"{acct_hint}"
             f"为避免弹出系统选择框抢占前台，默认禁止走 open-panel；"
-            f"请先一次性运行 `{SCRIPT_DIR / 'gemini-app-run'} setup-roots` 或 "
-            f"`{SCRIPT_DIR / 'gemini-app-run'} connect-folder --dir <父目录>` 预连父目录"
-            f"（推荐 {' 与 '.join(DEFAULT_PARENT_ROOTS)}），或显式加 --allow-open-panel。"
+            f"推荐运行 `gemini-subagent bind-folder --dir {project_dir}`"
+            f"（智能推荐绑定目录：{suggestion['suggested_root']}）"
+            f"或 `{SCRIPT_DIR / 'gemini-app-run'} connect-folder --guided --dir {project_dir}`"
+            f"（亦可使用 setup-roots 预连 {' 与 '.join(DEFAULT_PARENT_ROOTS)}，或显式加 --allow-open-panel）。{net_hint}"
         )
         state["status"] = "failed"
         state["app_state"] = "failed"
@@ -2731,8 +3395,15 @@ def cmd_run(args) -> int:
                             convs = pool.setdefault("conversations", {})
                             prev_entry = convs.get(target_conv_id) or {}
                             prev_turns = int(prev_entry.get("turns") or 0)
+                            eff_user_alias = str(
+                                c_resp.get("active_user_alias")
+                                or active_user_alias
+                                or prev_entry.get("user_alias")
+                                or ""
+                            ).strip()
                             convs[target_conv_id] = {
                                 "mount_dir": actual_mount_now,
+                                "user_alias": eff_user_alias,
                                 "status": "busy",
                                 "busy_pid": my_pid,
                                 "task_id": task_id,
@@ -2788,7 +3459,11 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                classified_read = classify_pool_slots(pool, mount_dir or str(project_dir))
+                classified_read = classify_pool_slots(
+                    pool,
+                    mount_dir or str(project_dir),
+                    user_alias=active_user_alias or None,
+                )
                 if classified_read["mutated"]:
                     save_pool(pool)
                 pref_candidates = classified_read["usable_idle_ids"]
@@ -2854,7 +3529,11 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                classified_dispatch = classify_pool_slots(pool, mount_dir or str(project_dir))
+                classified_dispatch = classify_pool_slots(
+                    pool,
+                    mount_dir or str(project_dir),
+                    user_alias=active_user_alias or None,
+                )
                 if classified_dispatch["mutated"]:
                     save_pool(pool)
                 preferred_convs = classified_dispatch["usable_idle_ids"]
@@ -2902,9 +3581,17 @@ def cmd_run(args) -> int:
                         actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
                         if cid:
                             convs = pool.setdefault("conversations", {})
-                            prev_turns = int((convs.get(cid) or {}).get("turns") or 0)
+                            prev_entry = convs.get(cid) or {}
+                            prev_turns = int(prev_entry.get("turns") or 0)
+                            eff_user_alias = str(
+                                resp.get("active_user_alias")
+                                or active_user_alias
+                                or prev_entry.get("user_alias")
+                                or ""
+                            ).strip()
                             convs[cid] = {
                                 "mount_dir": actual_mount_now,
+                                "user_alias": eff_user_alias,
                                 "status": "busy",
                                 "busy_pid": my_pid,
                                 "task_id": task_id,
@@ -3412,6 +4099,7 @@ def cmd_run(args) -> int:
                                             allow_open_panel,
                                             conv_title=conv_title,
                                             app_tag=app_tag,
+                                            user_alias=active_user_alias,
                                         )
                                         if r_code == 0 and r_resp.get("ok"):
                                             leased_conv_id = new_cid
@@ -3558,8 +4246,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
+    p.add_argument("--guided", action="store_true", help="配合 connect-folder 使用，自动复制推荐目录至剪贴板并只读轮询等待在 Gemini.app 确认绑定（零弹窗、不抢鼠标）")
+    p.add_argument("--wait-sec", type=float, default=120.0, help="配合 connect-folder --guided 使用，等待手动绑定的超时秒数（默认 120）")
+    p.add_argument("--exact", action="store_true", help="配合 connect-folder --guided 使用，强制仅绑定精确项目目录而不自动推荐父级工作区")
     p.add_argument("--all", action="store_true", help="配合 status 使用，显示全部历史任务记录")
-    p.add_argument("--json", action="store_true", help="配合 resolve-mount / pool-free / conv-health / rename-conv / read-model 使用，输出原始 JSON")
+    p.add_argument("--json", action="store_true", help="配合 resolve-mount / connect-folder / pool-free / conv-health / rename-conv / read-model 使用，输出原始 JSON")
     return p
 
 

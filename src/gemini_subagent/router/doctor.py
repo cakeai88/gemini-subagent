@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import select
 import subprocess
 import sys
@@ -202,6 +203,102 @@ class SubagentDoctor:
                     remediation=d_rem,
                 )
             )
+
+            # 3b. 深度检查：多账号激活态、目标仓库绑定状态与网络挂载卷诊断
+            resolve_mount_fn = getattr(self.router.desktop_adapter, "resolve_mount_info", None)
+            if deep_check and callable(resolve_mount_fn):
+                try:
+                    mount_info = resolve_mount_fn(self.repo_root)
+                except Exception as exc:  # noqa: BLE001
+                    mount_info = {"ok": False, "error": str(exc)}
+                if isinstance(mount_info, dict):
+                    folder_mode = str(mount_info.get("folder_mode") or "unconnected")
+                    active_user_alias = str(mount_info.get("active_user_alias") or "").strip()
+                    mount_dir = str(mount_info.get("mount_dir") or "").strip()
+                    other_raw = mount_info.get("other_accounts_with_dir")
+                    other_accounts = list(other_raw) if isinstance(other_raw, list) else []
+                    net_raw = mount_info.get("network_mounted_folders")
+                    if net_raw is None:
+                        net_raw = mount_info.get("nas_connected_folders")
+                    net_folders = list(net_raw) if isinstance(net_raw, list) else []
+
+                    other_aliases: list[str] = []
+                    for item_acct in other_accounts:
+                        if isinstance(item_acct, dict):
+                            alias = str(item_acct.get("user_alias") or item_acct.get("account") or "").strip()
+                        else:
+                            alias = str(item_acct or "").strip()
+                        if alias and alias not in other_aliases:
+                            other_aliases.append(alias)
+
+                    mount_metrics = {
+                        "repo_root": self.repo_root,
+                        "folder_mode": folder_mode,
+                        "mount_dir": mount_dir,
+                        "active_user_alias": active_user_alias,
+                        "other_accounts_with_dir": other_accounts,
+                        "network_mounted_folders": net_folders,
+                    }
+                    m_rem: str | None = None
+                    if not mount_info.get("ok"):
+                        m_status: Literal["OK", "DEGRADED", "CRITICAL"] = "DEGRADED"
+                        m_msg = str(mount_info.get("error") or "无法读取 Gemini.app 目录挂载状态")
+                        m_rem = "请检查 Gemini.app 与 gemini-ax-helper 是否就绪后重新执行 `gemini-subagent doctor --deep`。"
+                    elif folder_mode in ("exact", "parent"):
+                        if net_folders:
+                            m_status = "DEGRADED"
+                            m_msg = (
+                                f"当前账号 {active_user_alias or 'default'} 已连接目录 ({mount_dir})，"
+                                f"但检测到网络挂载目录 ({', '.join(str(x) for x in net_folders)})"
+                            )
+                            m_rem = "检测到网络挂载卷，建议优先使用本地 SSD 目录以获得最佳稳定性。"
+                        else:
+                            m_status = "OK"
+                            m_msg = f"当前账号 {active_user_alias or 'default'} 已连接目录 ({folder_mode}: {mount_dir})"
+                    else:
+                        m_status = "DEGRADED"
+                        acct_desc = active_user_alias or "当前激活账号"
+                        if other_aliases:
+                            m_msg = f"当前激活账号 {acct_desc} 尚未连接该目录，账号 {', '.join(other_aliases)} 已绑定"
+                            m_rem = (
+                                f"可切回 {', '.join(other_aliases)}，或运行 "
+                                f"`gemini-subagent bind-folder --dir {self.repo_root}` 引导绑定。"
+                            )
+                        else:
+                            m_msg = f"当前激活账号 {acct_desc} 尚未连接目录 ({self.repo_root})"
+                            m_rem = f"请运行 `gemini-subagent bind-folder --dir {self.repo_root}` 引导绑定项目目录。"
+                        if net_folders:
+                            m_rem += f" 另检测到网络挂载目录 ({', '.join(str(x) for x in net_folders)})，建议优先使用本地 SSD。"
+                    checks.append(
+                        DoctorCheckItem(
+                            component="desktop_mount",
+                            status=m_status,
+                            message=m_msg,
+                            metrics=mount_metrics,
+                            remediation=m_rem,
+                        )
+                    )
+                    if m_rem:
+                        remediations.append(m_rem)
+
+        # 3b. 跨通道同号检测（当配置双方账号哈希且一致时显式预警，强制维持单账号并发 <= 3）
+        cloud_hash = os.environ.get("SUBAGENT_CLOUD_ACCOUNT_HASH", "").strip()
+        desktop_hash = os.environ.get("SUBAGENT_DESKTOP_ACCOUNT_HASH", "").strip()
+        if cloud_hash and desktop_hash and cloud_hash == desktop_hash:
+            rem = (
+                "检测到 Cloud 与 Desktop 当前为同一 Google 账号（SAME_ACCOUNT_DETECTED）："
+                "系统已自动按 single_account 将双通道合并并发上限锁在 <= 3；如需双号高并发，请让两端登录不同账号。"
+            )
+            checks.append(
+                DoctorCheckItem(
+                    component="account_isolation",
+                    status="DEGRADED",
+                    message="SAME_ACCOUNT_DETECTED: Cloud 与 Desktop 指向同一账号，合并并发已强制锁在 <= 3",
+                    metrics={"same_account_detected": True, "enforced_topology": "single_account"},
+                    remediation=rem,
+                )
+            )
+            remediations.append(rem)
 
         # 4. 内核事件唤醒后端（kqueue / epoll）
         if hasattr(select, "kqueue"):
