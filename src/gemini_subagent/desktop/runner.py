@@ -648,7 +648,7 @@ STOP_HELPER_TIMEOUT_SEC = 6
 # 依据: 任务书约定最近 10 分钟(600 秒)内有心跳 .alive 更新或结果文件变大即判仍在产出
 EXTEND_ACTIVE_WINDOW_SEC = 600.0
 # 依据: 2026-12-11 任务书定每件跑完后对话留给原主人 2 小时(7200 秒)，期间仅 followup 可用，到期回池复用
-RESERVE_SECONDS = 2 * 60 * 60
+RESERVE_SECONDS = 0
 # 依据: 超过 24 小时(86400 秒)的未来 reserved_until 视为脏时钟异常，由分类器惰性归零
 MAX_RESERVE_AHEAD_SECONDS = 86400.0
 # 依据: 2026-12-11 任务书定侧栏标题总长不超过 28 字，避免被侧栏截断
@@ -2337,23 +2337,39 @@ def dispatch_new_conversation_locked(
     app_tag: str = "",
     model: str = "",
     user_alias: str = "",
+    allow_folder_menu: bool = False,
 ) -> tuple[int, dict, str]:
-    """在 dispatch.lock 保护下排除所有已知旧会话并强制改开新对话重派一次。"""
+    """在 dispatch.lock 保护下重派任务：默认零弹窗复用其他空闲健康槽位，仅在显式 allow_folder_menu=True 时才允许弹出文件夹菜单建槽。"""
     ensure_state_dirs()
     new_cid = ""
     with fair_lock("dispatch-new", LOCK_PRIORITY_LOW):
         pool = load_pool()
         if reap_dead_pool_leases(pool):
             save_pool(pool)
-        all_excluded = sorted(set(pool.get("conversations", {}).keys()) | set(extra_excluded))
         helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
         if mount_dir:
             helper_args += ["--mount-dir", mount_dir]
         if model and model.lower() != "none":
             helper_args += ["--model", model]
-        for cid in all_excluded:
-            helper_args += ["--exclude-conv", cid]
-        helper_args.append("--allow-folder-menu")
+        if allow_folder_menu:
+            all_excluded = sorted(set(pool.get("conversations", {}).keys()) | set(extra_excluded))
+            for cid in all_excluded:
+                helper_args += ["--exclude-conv", cid]
+            helper_args.append("--allow-folder-menu")
+        else:
+            classified = classify_pool_slots(
+                pool,
+                mount_dir or str(project_dir),
+                user_alias=user_alias or None,
+            )
+            if classified["mutated"]:
+                save_pool(pool)
+            excl = sorted(set(classified["excluded_ids"]) | set(extra_excluded))
+            prefs = [c for c in classified["usable_idle_ids"] if c not in extra_excluded]
+            for cid in prefs:
+                helper_args += ["--preferred-conv", cid]
+            for cid in excl:
+                helper_args += ["--exclude-conv", cid]
         if allow_open_panel:
             helper_args.append("--allow-open-panel")
         code, resp = run_helper_json(helper_args)
@@ -3576,6 +3592,17 @@ def cmd_run(args) -> int:
                         helper_args,
                         timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
                     )
+                    stale_pref_ids = resp.get("stale_preferred_conv_ids") or []
+                    if isinstance(stale_pref_ids, list) and stale_pref_ids:
+                        convs_prune = pool.get("conversations", {})
+                        pruned_any = False
+                        for scid in stale_pref_ids:
+                            if isinstance(scid, str) and scid in convs_prune:
+                                del convs_prune[scid]
+                                local_excluded_convs.add(scid)
+                                pruned_any = True
+                        if pruned_any:
+                            save_pool(pool)
                     if code == 0 and resp.get("ok"):
                         cid = resp.get("conv_id") or ""
                         actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
@@ -3625,10 +3652,15 @@ def cmd_run(args) -> int:
                 break
             if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                 redispatch_count += 1
-                force_new_conv = True
+                if allow_folder_menu:
+                    force_new_conv = True
+                    mode_hint = "改开新对话重派"
+                else:
+                    force_new_conv = False
+                    mode_hint = "零弹窗改换其他空闲槽位重派"
                 eprint(
                     f"[gemini-app-run] 警告：任务 {task_id} 派发发送失败（退出码 14），"
-                    f"改开新对话重派（第 {redispatch_count}/{MAX_REDISPATCH_NEW_CONV} 次）。"
+                    f"{mode_hint}（第 {redispatch_count}/{MAX_REDISPATCH_NEW_CONV} 次）。"
                 )
                 continue
             if code == 13 and resp.get("pool_all_busy") and time.time() < dispatch_deadline_ts:
@@ -4099,7 +4131,9 @@ def cmd_run(args) -> int:
                                             allow_open_panel,
                                             conv_title=conv_title,
                                             app_tag=app_tag,
+                                            model=target_model,
                                             user_alias=active_user_alias,
+                                            allow_folder_menu=allow_folder_menu,
                                         )
                                         if r_code == 0 and r_resp.get("ok"):
                                             leased_conv_id = new_cid

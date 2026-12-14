@@ -1299,3 +1299,110 @@ def test_guided_connect_folder_clipboard_polling_and_error_gates(
     # 5. 防回归门禁：runner.py 中 rename_conversation_best_effort( 严格保持为 1（仅定义、0 自动调用）
     runner_src = (Path(__file__).resolve().parents[1] / "src/gemini_subagent/desktop/runner.py").read_text(encoding="utf-8")
     assert runner_src.count("rename_conversation_best_effort(") == 1
+
+
+def test_zero_focus_steal_pool_defaults_and_no_silent_folder_menu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """防回归门禁：默认 RESERVE_SECONDS == 0 避免完工槽位冻结 2 小时触发 prepare-pool 抢焦点，且默认重派严禁静默追加 --allow-folder-menu。"""
+    # 1. 默认 RESERVE_SECONDS 必须为 0（可用环境变量按需覆写）
+    monkeypatch.delenv("GEMINI_APP_RUN_RESERVE_SEC", raising=False)
+    assert runner.RESERVE_SECONDS == 0
+    assert runner.get_reserve_sec() == 0.0
+    monkeypatch.setenv("GEMINI_APP_RUN_RESERVE_SEC", "120")
+    assert runner.get_reserve_sec() == 120.0
+    monkeypatch.delenv("GEMINI_APP_RUN_RESERVE_SEC", raising=False)
+
+    # 2. release_pool_lease 完工释放后 reserved_until 必须为 0.0，槽位立即可复用
+    state_dir = tmp_path / "state"
+    tasks_dir = state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    mount_dir = tmp_path / "repo"
+    mount_dir.mkdir()
+    monkeypatch.setattr(runner, "STATE_DIR", state_dir)
+    monkeypatch.setattr(runner, "TASKS_DIR", tasks_dir)
+    monkeypatch.setattr(runner, "POOL_FILE", state_dir / "conv_pool.json")
+    monkeypatch.setattr(runner, "LOCK_FILE", state_dir / "dispatch.lock")
+    monkeypatch.setattr(runner, "LOCK_QUEUE_DIR", state_dir / "lock_queue")
+
+    pool_init = {
+        "conversations": {
+            "c_slot_1": {
+                "mount_dir": str(mount_dir),
+                "user_alias": "user1",
+                "status": "busy",
+                "busy_pid": 999999,
+                "turns": 1,
+                "last_used_ts": 1_800_000_000.0,
+                "last_done": False,
+                "last_outcome": "running",
+            },
+            "c_slot_2": {
+                "mount_dir": str(mount_dir),
+                "user_alias": "user1",
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 0,
+                "last_used_ts": 1_799_999_000.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+        }
+    }
+    (state_dir / "conv_pool.json").write_text(json.dumps(pool_init, ensure_ascii=False), encoding="utf-8")
+    runner.release_pool_lease("c_slot_1", 999999, last_done=True, last_outcome="done")
+    reloaded = runner.load_pool()
+    assert reloaded["conversations"]["c_slot_1"]["status"] == "idle"
+    assert reloaded["conversations"]["c_slot_1"]["reserved_until"] == 0.0
+    cls_after = runner.classify_pool_slots(reloaded, str(mount_dir), unfinished_convs=set(), user_alias="user1")
+    assert set(cls_after["usable_idle_ids"]) == {"c_slot_1", "c_slot_2"}
+    assert cls_after["reserved_ids"] == []
+
+    # 3. dispatch_new_conversation_locked 默认 allow_folder_menu=False 时绝不附加 --allow-folder-menu
+    captured_args: list[list[str]] = []
+
+    def fake_run_helper(argv: list[str], **_kw: Any) -> tuple[int, dict[str, Any]]:
+        captured_args.append(list(argv))
+        return 0, {"ok": True, "conv_id": "c_slot_2", "mount_dir": str(mount_dir), "dispatch_mode": "reuse"}
+
+    monkeypatch.setattr(runner, "run_helper_json", fake_run_helper)
+    rc, resp, cid = runner.dispatch_new_conversation_locked(
+        mount_dir,
+        str(mount_dir),
+        "test prompt",
+        "t1",
+        12345,
+        {"c_slot_1"},
+        False,
+        model="Neon",
+        user_alias="user1",
+    )
+    assert rc == 0 and resp["ok"] is True and cid == "c_slot_2"
+    assert len(captured_args) == 1
+    assert "--allow-folder-menu" not in captured_args[0]
+    assert "--preferred-conv" in captured_args[0] and "c_slot_2" in captured_args[0]
+    assert "--exclude-conv" in captured_args[0] and "c_slot_1" in captured_args[0]
+
+    # 4. 仅显式 allow_folder_menu=True 时才允许附带 --allow-folder-menu
+    captured_args.clear()
+    rc2, resp2, _ = runner.dispatch_new_conversation_locked(
+        mount_dir,
+        str(mount_dir),
+        "test prompt",
+        "t2",
+        12345,
+        {"c_slot_1"},
+        False,
+        model="Neon",
+        user_alias="user1",
+        allow_folder_menu=True,
+    )
+    assert rc2 == 0 and resp2["ok"] is True
+    assert "--allow-folder-menu" in captured_args[0]
+
+    # 5. ax_helper.swift 源码结构防回归：AXOutline 跳过与 stale_preferred_conv_ids 回报已就位
+    swift_src = (Path(__file__).resolve().parents[1] / "native/macos/ax_helper.swift").read_text(encoding="utf-8")
+    assert 'skipRoles: ["AXOutline"]' in swift_src
+    assert "stale_preferred_conv_ids" in swift_src
+    assert "onMenuClosed" in swift_src

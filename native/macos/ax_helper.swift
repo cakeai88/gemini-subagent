@@ -105,6 +105,7 @@ struct JSONResult: Codable {
     var model_tier: String?
     var model_readable: Bool?
     var composer_ready: Bool?
+    var stale_preferred_conv_ids: [String]?
     var step_timings_ms: [String: Double]?
 }
 
@@ -558,22 +559,28 @@ func axFrame(_ el: AXUIElement) -> CGRect? {
     return CGRect(origin: pt, size: sz)
 }
 
-func axFind(_ el: AXUIElement, maxDepth: Int = kDefaultMaxAXDepth, depth: Int = 0, pred: (AXUIElement) -> Bool) -> AXUIElement? {
+func axFind(_ el: AXUIElement, maxDepth: Int = kDefaultMaxAXDepth, depth: Int = 0, skipRoles: Set<String> = [], pred: (AXUIElement) -> Bool) -> AXUIElement? {
+    if !skipRoles.isEmpty && depth > 0 && skipRoles.contains(axString(el, kAXRoleAttribute)) {
+        return nil
+    }
     if pred(el) { return el }
     if depth >= maxDepth { return nil }
     for c in axChildren(el) {
-        if let f = axFind(c, maxDepth: maxDepth, depth: depth + 1, pred: pred) {
+        if let f = axFind(c, maxDepth: maxDepth, depth: depth + 1, skipRoles: skipRoles, pred: pred) {
             return f
         }
     }
     return nil
 }
 
-func axFindAll(_ el: AXUIElement, maxDepth: Int = kDefaultMaxAXDepth, depth: Int = 0, pred: (AXUIElement) -> Bool, out: inout [AXUIElement]) {
+func axFindAll(_ el: AXUIElement, maxDepth: Int = kDefaultMaxAXDepth, depth: Int = 0, skipRoles: Set<String> = [], pred: (AXUIElement) -> Bool, out: inout [AXUIElement]) {
+    if !skipRoles.isEmpty && depth > 0 && skipRoles.contains(axString(el, kAXRoleAttribute)) {
+        return
+    }
     if pred(el) { out.append(el) }
     if depth >= maxDepth { return }
     for c in axChildren(el) {
-        axFindAll(c, maxDepth: maxDepth, depth: depth + 1, pred: pred, out: &out)
+        axFindAll(c, maxDepth: maxDepth, depth: depth + 1, skipRoles: skipRoles, pred: pred, out: &out)
     }
 }
 
@@ -681,11 +688,11 @@ func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIEl
 
 func dismissStaleDialogs(_ axApp: AXUIElement) {
     if let mw = getMainWindow(axApp),
-       let menu = axFind(mw, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
+       let menu = axFind(mw, maxDepth: 15, skipRoles: ["AXOutline"], pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
         axCancel(menu)
         _ = waitUntil(timeoutSec: 1.5, intervalMs: 50) {
             guard let w = getMainWindow(axApp) else { return true }
-            return axFind(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) == nil
+            return axFind(w, maxDepth: 15, skipRoles: ["AXOutline"], pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) == nil
         }
     }
     if let panel = getOpenPanel(axApp) {
@@ -711,18 +718,18 @@ func dismissStaleDialogs(_ axApp: AXUIElement) {
 }
 
 func findComposerTextArea(_ mw: AXUIElement) -> AXUIElement? {
-    return axFind(mw, maxDepth: 20, pred: { el in
+    return axFind(mw, maxDepth: 20, skipRoles: ["AXOutline"], pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXTextArea" else { return false }
         let desc = axString(el, kAXDescriptionAttribute)
         let help = axString(el, kAXHelpAttribute)
         return desc.contains("分配任务") || desc.contains("接下来做什么") || desc.contains("问问") ||
                desc.contains("Assign") || desc.contains("Ask") || desc.lowercased().contains("what's next") ||
                help.contains("Gemini") || !desc.isEmpty
-    }) ?? axFind(mw, maxDepth: 20, pred: { axString($0, kAXRoleAttribute) == "AXTextArea" })
+    }) ?? axFind(mw, maxDepth: 20, skipRoles: ["AXOutline"], pred: { axString($0, kAXRoleAttribute) == "AXTextArea" })
 }
 
 func findFolderButton(_ mw: AXUIElement) -> AXUIElement? {
-    return axFind(mw, maxDepth: 15, pred: { el in
+    return axFind(mw, maxDepth: 15, skipRoles: ["AXOutline"], pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         return d == "文件夹" || d == "Folders" || d == "Folder"
@@ -730,7 +737,7 @@ func findFolderButton(_ mw: AXUIElement) -> AXUIElement? {
 }
 
 func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
-    return axFind(mw, maxDepth: 15, pred: { el in
+    return axFind(mw, maxDepth: 15, skipRoles: ["AXOutline"], pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let h = axString(el, kAXHelpAttribute)
         let d = axString(el, kAXDescriptionAttribute)
@@ -740,7 +747,7 @@ func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
 
 func hasExactFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
     guard hasRemoveFolderButton(mw) else { return false }
-    return axFind(mw, maxDepth: 15, pred: { el in
+    return axFind(mw, maxDepth: 15, skipRoles: ["AXOutline"], pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
@@ -749,7 +756,7 @@ func hasExactFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
 }
 
 func hasSelectedFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
-    return axFind(mw, maxDepth: 15, pred: { el in
+    return axFind(mw, maxDepth: 15, skipRoles: ["AXOutline"], pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
@@ -1171,6 +1178,7 @@ struct ReuseSelectionOutcome {
     var ok: Bool
     var convId: String?
     var skippedBusyCount: Int
+    var stalePreferredIds: [String] = []
     var error: String?
 }
 
@@ -1187,11 +1195,23 @@ func selectReusableMountedConversation(
 
     let mountBase = URL(fileURLWithPath: mountCanonical).lastPathComponent
     let allConnected = readAuthorizedConnectedFolders()
-    let allItems = listSidebarConversations(mw)
+    var allItems = listSidebarConversations(mw)
     var byId: [String: SidebarConvItem] = [:]
     for it in allItems { byId[it.id] = it }
+    if !preferredConvIds.isEmpty && !preferredConvIds.contains(where: { byId[$0] != nil }) {
+        if let curScroll = readSidebarScrollPos(mw), curScroll > 0.02 {
+            _ = setSidebarScrollPos(mw, value: 0.0)
+            usleep(kSidebarScrollSettleUs)
+            if let mwTop = getMainWindow(axApp) {
+                allItems = listSidebarConversations(mwTop)
+                byId = [:]
+                for it in allItems { byId[it.id] = it }
+            }
+        }
+    }
 
     var skippedBusy = 0
+    var stalePreferredIds: [String] = []
     var orderedCandidates: [(item: SidebarConvItem, registered: Bool)] = []
     var seen: Set<String> = []
 
@@ -1267,11 +1287,12 @@ func selectReusableMountedConversation(
         }
         if cand.registered {
             if hasExactFolderChip(wCheck, expectedName: mountBase) {
-                return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
+                return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, stalePreferredIds: stalePreferredIds, error: nil)
             }
+            stalePreferredIds.append(cand.item.id)
         } else {
             if conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected) {
-                return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
+                return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, stalePreferredIds: stalePreferredIds, error: nil)
             }
         }
     }
@@ -1280,6 +1301,7 @@ func selectReusableMountedConversation(
         ok: false,
         convId: nil,
         skippedBusyCount: skippedBusy,
+        stalePreferredIds: stalePreferredIds,
         error: "未找到已挂载 \(mountCanonical) 的空闲可复用会话（跳过忙碌/不匹配 \(skippedBusy) 个）。为避免弹出 ConnectedFolderNSMenu 导致浮窗与抢焦点，默认派发禁止弹窗建槽；请先一次性执行 `gemini-app-run prepare-pool --dir \(mountCanonical)` 预建会话槽位，或显式加 `--allow-folder-menu`。"
     )
 }
@@ -1369,7 +1391,7 @@ func withBackgroundFolderMenu<T>(
     let appeared = waitUntil(timeoutSec: kFolderMenuAppearTimeoutSec, intervalMs: kMenuPollIntervalMs) {
         guard let w = getMainWindow(axApp) else { return false }
         var menus: [AXUIElement] = []
-        axFindAll(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+        axFindAll(w, maxDepth: 15, skipRoles: ["AXOutline"], pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
         for m in menus {
             var curItems: [AXUIElement] = []
             axFindAll(m, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &curItems)
@@ -1387,7 +1409,7 @@ func withBackgroundFolderMenu<T>(
 
     guard appeared, let menu = foundMenu else {
         if let w = getMainWindow(axApp),
-           let staleMenu = axFind(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
+           let staleMenu = axFind(w, maxDepth: 15, skipRoles: ["AXOutline"], pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
             axCancel(staleMenu)
         }
         _ = sem.wait(timeout: .now() + kMenuCloseWaitSec)
@@ -1397,7 +1419,7 @@ func withBackgroundFolderMenu<T>(
     let (val, keepOpen) = handler(menu, items)
     if !keepOpen {
         if let w = getMainWindow(axApp),
-           let stillMenu = axFind(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
+           let stillMenu = axFind(w, maxDepth: 15, skipRoles: ["AXOutline"], pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
             axCancel(stillMenu)
         }
     }
@@ -1573,7 +1595,7 @@ func restoreDesktopAfterFolderMenu(
 }
 
 /// 仅用于显式一次性 prepare-pool 建槽或显式传 --allow-folder-menu。
-func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMountDir: String?) -> FolderConnectOutcome {
+func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMountDir: String?, onMenuClosed: (() -> Void)? = nil) -> FolderConnectOutcome {
     let targetCanonical = canonicalPath(targetDir)
     let prevName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
     let authorizedSet = Set(readAuthorizedConnectedFolders())
@@ -1618,6 +1640,7 @@ func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMoun
         }
     }
 
+    onMenuClosed?()
     guard menuRes.ok, let pick = menuRes.value else {
         return FolderConnectOutcome(ok: false, mode: "", mountDir: "", foregroundSec: 0, prevAppName: prevName, error: menuRes.error)
     }
@@ -1701,7 +1724,7 @@ func isBackupLimitCardGroup(_ el: AXUIElement) -> Bool {
 
 func findBackupLimitContinueButton(_ mw: AXUIElement) -> AXUIElement? {
     var cards: [AXUIElement] = []
-    axFindAll(mw, maxDepth: kDefaultMaxAXDepth, pred: { isBackupLimitCardGroup($0) }, out: &cards)
+    axFindAll(mw, maxDepth: kDefaultMaxAXDepth, skipRoles: ["AXOutline"], pred: { isBackupLimitCardGroup($0) }, out: &cards)
     for card in cards {
         if let btn = axFind(card, maxDepth: 3, pred: { isContinueActionButton($0) }) {
             return btn
@@ -1748,13 +1771,13 @@ func normalizeModelTarget(_ raw: String) -> String {
 }
 
 func readModelSelectorLabel(_ mw: AXUIElement) -> String {
-    if let btn = axFind(mw, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "tab_stop_model_selector" }) {
+    if let btn = axFind(mw, maxDepth: 18, skipRoles: ["AXOutline"], pred: { axString($0, "AXIdentifier") == "tab_stop_model_selector" }) {
         let label = [axString(btn, kAXDescriptionAttribute), axString(btn, kAXTitleAttribute), axString(btn, kAXValueAttribute)]
             .first { !$0.isEmpty } ?? ""
         if !label.isEmpty { return label }
     }
     let keywords = ["pro", "flash", "fast", "thinking", "思考", "模型", "深度", "neon", "hydrogen"]
-    if let found = axFind(mw, maxDepth: 18, pred: { el in
+    if let found = axFind(mw, maxDepth: 18, skipRoles: ["AXOutline"], pred: { el in
         let role = axString(el, kAXRoleAttribute)
         guard role == "AXPopUpButton" || role == "AXMenuButton" || role == "AXButton" else { return false }
         let text = [axString(el, kAXTitleAttribute), axString(el, kAXDescriptionAttribute), axString(el, "AXIdentifier"), axString(el, kAXValueAttribute)]
@@ -1831,7 +1854,7 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
 
     let hasSend = waitUntil(timeoutSec: kSendEnableTimeoutSec, intervalMs: 60) {
         guard let w = getMainWindow(axApp),
-              let sb = axFind(w, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }) else {
+              let sb = axFind(w, maxDepth: 18, skipRoles: ["AXOutline"], pred: { axString($0, "AXIdentifier") == "send_button" }) else {
             return false
         }
         return axBool(sb, kAXEnabledAttribute) ?? false
@@ -1839,14 +1862,14 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
 
     guard hasSend,
           let w = getMainWindow(axApp),
-          let sendBtn = axFind(w, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }) else {
+          let sendBtn = axFind(w, maxDepth: 18, skipRoles: ["AXOutline"], pred: { axString($0, "AXIdentifier") == "send_button" }) else {
         return (false, false, "未找到可用的发送按钮(send_button)")
     }
 
     func verifySubmitted(timeout: Double) -> Bool {
         return waitUntil(timeoutSec: timeout, intervalMs: 100) {
             guard let w2 = getMainWindow(axApp) else { return false }
-            if axFind(w2, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
+            if axFind(w2, maxDepth: 18, skipRoles: ["AXOutline"], pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
                 return true
             }
             if let ta2 = findComposerTextArea(w2) {
@@ -2424,7 +2447,7 @@ if cmd == "prepare-pool-slot" {
         let r = ensureRestored()
         emitAndExit(JSONResult(ok: false, code: 12, error: "未能新建对话或切换到任务模式", prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
     }
-    let conn = connectFolderViaMenu(axApp, targetDir: bestRoot, preferredMountDir: bestRoot)
+    let conn = connectFolderViaMenu(axApp, targetDir: bestRoot, preferredMountDir: bestRoot, onMenuClosed: { _ = ensureRestored() })
     let r = ensureRestored()
     if !conn.ok {
         emitAndExit(JSONResult(ok: false, code: 13, error: conn.error ?? "挂载父目录失败", target_dir: absDir, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
@@ -2616,7 +2639,7 @@ if cmd == "dispatch" {
                 restore_sec: r.elapsedSec
             ))
         }
-        let conn = connectFolderViaMenu(axApp, targetDir: absDir, preferredMountDir: resolvedMount)
+        let conn = connectFolderViaMenu(axApp, targetDir: absDir, preferredMountDir: resolvedMount, onMenuClosed: { _ = ensureRestored() })
         // 文件夹菜单选完即刻恢复桌面，再在后台写入提示词并发送，把窗口/焦点打断压到最低
         let r = ensureRestored()
         if !conn.ok {
@@ -2700,12 +2723,13 @@ if cmd == "dispatch" {
             foreground_sec: 0.0,
             prev_app: prevName,
             dispatch_mode: "reuse_failed",
-            pool_all_busy: allBusy
+            pool_all_busy: allBusy,
+            stale_preferred_conv_ids: reuse.stalePreferredIds.isEmpty ? nil : reuse.stalePreferredIds
         ))
     }
 
     let modelRes = ensureModelSelected(axApp, targetModel: requestedModel)
-    let sent = inputAndSendPromptBackground(axApp, prompt: prompt)
+    let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
     if !sent.ok {
         emitAndExit(JSONResult(
             ok: false,
@@ -2737,7 +2761,8 @@ if cmd == "dispatch" {
         conv_id: selectedConvId,
         dispatch_mode: dispatchMode,
         model_tier: modelRes.label,
-        model_readable: modelRes.ok
+        model_readable: modelRes.ok,
+        stale_preferred_conv_ids: reuse.stalePreferredIds.isEmpty ? nil : reuse.stalePreferredIds
     ))
 }
 
