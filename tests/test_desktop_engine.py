@@ -653,13 +653,11 @@ def test_desktop_engine_facade_and_mcp_followup_model(short_uds_dir: Path, tmp_p
 
 
 def test_extract_conv_title_from_brief_eliminates_init_placeholder(tmp_path: Path) -> None:
-    """验证自动标题提炼能剥离 Markdown 符号与前置标签，杜绝无意义「初始化」侧栏名。"""
+    """验证源头提示词自动命名：首行注入任务主题且派活全链路严禁自动调用会抢占鼠标的 GUI rename-conv。"""
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location(
-        "subagent_desktop_runner_title_test",
-        Path(__file__).resolve().parents[1] / "src/gemini_subagent/desktop/runner.py",
-    )
+    runner_path = Path(__file__).resolve().parents[1] / "src/gemini_subagent/desktop/runner.py"
+    spec = importlib.util.spec_from_file_location("subagent_desktop_runner_title_test", runner_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -670,3 +668,16 @@ def test_extract_conv_title_from_brief_eliminates_init_placeholder(tmp_path: Pat
     assert "初始化" not in title
     assert title.startswith("gemini-subagent 统一路由")
     assert len(title) <= mod.MAX_CONV_TITLE_CHARS
+
+    # 源头命名：首条 Prompt 直接以「任务主题：<标题>」开头，由 Gemini 原生自动命名，零弹窗、零抢鼠标
+    prompt = mod.build_prompt(tmp_path, str(tmp_path), "task_001", task_title=title)
+    assert prompt.startswith(f"任务主题：{title}\n")
+
+    # 物理防回归门禁：派活 / 追问 / 预建槽位均绝不自动调用会弹出 NSMenu 抢占鼠标的 rename_conversation_best_effort
+    src = runner_path.read_text(encoding="utf-8")
+    assert src.count("rename_conversation_best_effort(") == 1  # 仅保留函数定义，0 处自动调用
+
+    # 预建槽位源头提示词不得包含「初始化」占位词
+    swift_src = (Path(__file__).resolve().parents[1] / "native/macos/ax_helper.swift").read_text(encoding="utf-8")
+    assert "初始化后台复用会话槽位" not in swift_src
+    assert "任务主题：" in swift_src

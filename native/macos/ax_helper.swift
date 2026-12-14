@@ -2103,6 +2103,7 @@ if cmd == "connect-folder" {
 if cmd == "prepare-pool-slot" {
     var targetDir = ""
     var targetModel = "Neon"
+    var slotTitleArg = ""
     var i = 1
     while i < args.count {
         if args[i] == "--dir", i + 1 < args.count {
@@ -2110,6 +2111,9 @@ if cmd == "prepare-pool-slot" {
             i += 2
         } else if args[i] == "--model", i + 1 < args.count {
             targetModel = args[i + 1]
+            i += 2
+        } else if args[i] == "--title", i + 1 < args.count {
+            slotTitleArg = args[i + 1]
             i += 2
         } else {
             i += 1
@@ -2156,7 +2160,11 @@ if cmd == "prepare-pool-slot" {
     if !conn.ok {
         emitAndExit(JSONResult(ok: false, code: 13, error: conn.error ?? "挂载父目录失败", target_dir: absDir, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
     }
-    let initPrompt = "[gapp-pool] 初始化后台复用会话槽位（mount=\(bestRoot)），请只回复 OK，不要修改任何文件。"
+    let repoName = URL(fileURLWithPath: bestRoot).lastPathComponent
+    let slotLabel = slotTitleArg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ? "\(repoName) 后台任务槽"
+        : slotTitleArg.trimmingCharacters(in: .whitespacesAndNewlines)
+    let initPrompt = "任务主题：\(slotLabel)\n工作区 \(bestRoot) 后台任务槽就绪（用于承接 \(repoName) 工程任务），请只回复 OK，不要修改任何文件。"
     let modelRes = ensureModelSelected(axApp, targetModel: targetModel)
     let sent = inputAndSendPromptBackground(axApp, prompt: initPrompt)
     if !sent.ok {

@@ -1157,8 +1157,8 @@ def create_task_dir(project_dir: Path) -> tuple[str, Path]:
             idx += 1
 
 
-def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
-    """根据实际挂载根目录生成给 Gemini 的开场词。
+def build_prompt(project_dir: Path, mount_dir: str, task_id: str, task_title: str = "") -> str:
+    """根据实际挂载根目录生成给 Gemini 的开场词（首行带任务主题，由 Gemini 原生自动命名，绝不弹窗或抢占鼠标）。
 
     - 若挂载根目录就是 project_dir，保持原有短格式开头，并补充挂载路径与分批落盘指令；
     - 若挂载的是已预连父目录（如 ~/work 或 ~/Projects），用相对路径精确指向子目录的 .gemini-task，
@@ -1166,8 +1166,11 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
     """
     proj_canon = os.path.realpath(str(project_dir))
     mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
+    clean_title = " ".join(str(task_title or "").split()).strip()[:MAX_CONV_TITLE_CHARS]
+    title_prefix = f"任务主题：{clean_title}\n" if clean_title else ""
     if mount_canon == proj_canon:
         return (
+            f"{title_prefix}"
             f"读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"分批写同目录 result.md，每做完一项追加，全部做完最后一行写 DONE；"
             f"回合要结束前先写当前进度（未全部完成不要写 DONE）。"
@@ -1176,6 +1179,7 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
     rel_dir = os.path.relpath(proj_canon, mount_canon)
     rel_task = f"{rel_dir}/.gemini-task/{task_id}"
     return (
+        f"{title_prefix}"
         f"项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，"
         f"每做完一项追加，全部做完最后一行写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
@@ -1758,8 +1762,6 @@ def dispatch_new_conversation_locked(
                 if app_tag:
                     convs[new_cid]["app_tag"] = app_tag
                 save_pool(pool)
-                if conv_title:
-                    rename_conversation_best_effort(new_cid, conv_title)
     return code, resp, new_cid
 
 
@@ -2236,8 +2238,9 @@ def cmd_prepare_pool(args) -> int:
     ensure_state_dirs()
     created = 0
     for idx in range(count):
+        slot_title = f"{target.name or 'repo'} 后台任务槽 #{idx + 1}"[:MAX_CONV_TITLE_CHARS]
         with fair_lock("prepare-pool", LOCK_PRIORITY_LOW):
-            helper_argv = ["prepare-pool-slot", "--dir", str(target)]
+            helper_argv = ["prepare-pool-slot", "--dir", str(target), "--title", slot_title]
             if target_model and target_model.lower() != "none":
                 helper_argv += ["--model", target_model]
             code, data = run_helper_json(helper_argv)
@@ -2245,8 +2248,7 @@ def cmd_prepare_pool(args) -> int:
                 cid = data.get("conv_id") or ""
                 mount_dir = data.get("mount_dir") or str(target)
                 if cid:
-                    slot_title = f"{Path(mount_dir).name or 'repo'}·空闲槽#{idx + 1}"[:MAX_CONV_TITLE_CHARS]
-                    rename_conversation_best_effort(cid, slot_title)
+                    slot_title = f"{Path(mount_dir).name or 'repo'} 后台任务槽 #{idx + 1}"[:MAX_CONV_TITLE_CHARS]
                     pool = load_pool()
                     reap_dead_pool_leases(pool)
                     pool.setdefault("conversations", {})[cid] = {
@@ -2398,7 +2400,19 @@ def cmd_run(args) -> int:
 
     target_conv_id = (getattr(args, "conv_id", None) or "").strip()
     target_model = (getattr(args, "model", None) or os.environ.get("GEMINI_APP_RUN_MODEL") or "Neon").strip()
-    prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
+    line_name = (getattr(args, "line", None) or "").strip()
+    app_tag = (getattr(args, "app_tag", None) or "").strip()
+    conv_title = (getattr(args, "conv_title", None) or "").strip()[:MAX_CONV_TITLE_CHARS]
+    if not conv_title:
+        if line_name:
+            conv_title = format_conv_title(line_name, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:])
+        else:
+            conv_title = extract_conv_title_from_brief(brief_dst, brief_src.stem)
+    prompt = (
+        build_followup_prompt(project_dir, mount_dir, task_id)
+        if target_conv_id
+        else build_prompt(project_dir, mount_dir, task_id, task_title=conv_title)
+    )
     requested_model_tier = detect_brief_model_tier(brief_dst)
     model_probe = {"model_readable": False, "model_tier": "", "message": "probe_disabled"} if os.environ.get("GEMINI_APP_PROBE_MODEL") == "0" else probe_model_tier()
     if requested_model_tier == "strongest" and not model_probe.get("model_readable"):
@@ -2408,14 +2422,6 @@ def cmd_run(args) -> int:
     started_ts = queued_ts
     # 依据: --timeout 单位为分钟，换算为秒（60.0）作为基础时限。
     base_timeout_sec = args.timeout * 60.0
-    line_name = (getattr(args, "line", None) or "").strip()
-    app_tag = (getattr(args, "app_tag", None) or "").strip()
-    conv_title = (getattr(args, "conv_title", None) or "").strip()[:MAX_CONV_TITLE_CHARS]
-    if not conv_title:
-        if line_name:
-            conv_title = format_conv_title(line_name, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:])
-        else:
-            conv_title = extract_conv_title_from_brief(brief_dst, brief_src.stem)
     rename_ok = False
     rename_err = ""
     state_file = TASKS_DIR / f"{task_id}-{os.getpid()}.json"
@@ -2577,8 +2583,6 @@ def cmd_run(args) -> int:
                                 convs[target_conv_id]["app_tag"] = eff_tag
                             save_pool(pool)
                             leased_conv_id = target_conv_id
-                            if conv_title:
-                                rename_ok, rename_err = rename_conversation_best_effort(target_conv_id, conv_title)
                         else:
                             if c_resp.get("timeout"):
                                 code = 13
@@ -2732,8 +2736,6 @@ def cmd_run(args) -> int:
                                 convs[cid]["app_tag"] = app_tag
                             save_pool(pool)
                             leased_conv_id = cid
-                            if conv_title:
-                                rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
                     elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                         bad_cid = resp.get("conv_id") or ""
                         if bad_cid:
