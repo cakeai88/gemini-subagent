@@ -663,8 +663,9 @@ func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIEl
     // 最小化、隐藏(⌘H)、压在别的窗口下、桌面最上但非前台四种状态均可直接拿到主窗口，严禁做任何恢复/抬升动作。
     if let mw = getMainWindow(axApp) { return mw }
 
-    // 仅在真正完全没有主窗口（如用户 ⌘W 关窗或冷启动未建窗）时后台建窗，并立即保持隐藏或最小化，避免停留在屏幕上。
+    // 仅在真正完全没有主窗口（如用户 ⌘W 关窗或冷启动未建窗）时后台建窗，并立即保持隐藏或最小化且还回前台应用，避免抢占焦点。
     let wasHidden = app.isHidden
+    let prevFront = NSWorkspace.shared.frontmostApplication
     var created = false
     if let mb = axAttr(axApp, kAXMenuBarAttribute) {
         let openTitles = Set(["打开应用", "Open App", "Open Gemini"])
@@ -674,7 +675,7 @@ func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIEl
         }
     }
     if !created {
-        _ = runProcess("/usr/bin/open", ["-g", "googlegemini://newchat"])
+        _ = runProcess("/usr/bin/open", ["-g", "-j", "googlegemini://newchat"])
         created = waitUntil(timeoutSec: 8.0, intervalMs: 150) { getMainWindow(axApp) != nil }
     }
     guard let mw = getMainWindow(axApp) else { return nil }
@@ -682,6 +683,9 @@ func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIEl
         _ = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanTrue)
     } else {
         _ = AXUIElementSetAttributeValue(mw, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+    }
+    if let pf = prevFront {
+        _ = restorePreviousNonGeminiApp(pf, geminiPID: app.processIdentifier)
     }
     return getMainWindow(axApp) ?? mw
 }
@@ -1199,13 +1203,17 @@ func selectReusableMountedConversation(
     var byId: [String: SidebarConvItem] = [:]
     for it in allItems { byId[it.id] = it }
     if !preferredConvIds.isEmpty && !preferredConvIds.contains(where: { byId[$0] != nil }) {
-        if let curScroll = readSidebarScrollPos(mw), curScroll > 0.02 {
-            _ = setSidebarScrollPos(mw, value: 0.0)
+        let curScroll = readSidebarScrollPos(mw) ?? 0.0
+        for probePos in [0.0, 0.25] {
+            if abs(curScroll - probePos) < 0.02 && probePos == 0.0 { continue }
+            guard let mwCur = getMainWindow(axApp) else { break }
+            if !setSidebarScrollPos(mwCur, value: probePos) { break }
             usleep(kSidebarScrollSettleUs)
-            if let mwTop = getMainWindow(axApp) {
-                allItems = listSidebarConversations(mwTop)
+            if let mwScanned = getMainWindow(axApp) {
+                allItems = listSidebarConversations(mwScanned)
                 byId = [:]
                 for it in allItems { byId[it.id] = it }
+                if preferredConvIds.contains(where: { byId[$0] != nil }) { break }
             }
         }
     }
@@ -1289,7 +1297,17 @@ func selectReusableMountedConversation(
             if hasExactFolderChip(wCheck, expectedName: mountBase) {
                 return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, stalePreferredIds: stalePreferredIds, error: nil)
             }
-            stalePreferredIds.append(cand.item.id)
+            // 二次等待 300ms 防止高负载下芯片延迟水合导致误删健康槽位
+            let chipHydrated = waitUntil(timeoutSec: 0.3, intervalMs: 60) {
+                guard let wRetry = getMainWindow(axApp) else { return false }
+                return hasExactFolderChip(wRetry, expectedName: mountBase)
+            }
+            if chipHydrated {
+                return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, stalePreferredIds: stalePreferredIds, error: nil)
+            }
+            if let wFinal = getMainWindow(axApp), !hasRemoveFolderButton(wFinal) {
+                stalePreferredIds.append(cand.item.id)
+            }
         } else {
             if conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected) {
                 return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, stalePreferredIds: stalePreferredIds, error: nil)
@@ -1640,12 +1658,13 @@ func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMoun
         }
     }
 
-    onMenuClosed?()
     guard menuRes.ok, let pick = menuRes.value else {
+        onMenuClosed?()
         return FolderConnectOutcome(ok: false, mode: "", mountDir: "", foregroundSec: 0, prevAppName: prevName, error: menuRes.error)
     }
 
     guard let matchedPath = pick.matchedPath else {
+        onMenuClosed?()
         let authList = authorizedSet.sorted().joined(separator: ", ")
         let menuList = pick.availablePaths.joined(separator: ", ")
         return FolderConnectOutcome(
@@ -1659,11 +1678,13 @@ func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMoun
     }
 
     if pick.pressErr != .success {
+        onMenuClosed?()
         return FolderConnectOutcome(ok: false, mode: "", mountDir: matchedPath, foregroundSec: 0, prevAppName: prevName, error: "点选文件夹菜单项失败（AXError \(pick.pressErr.rawValue)）")
     }
 
     let mountBase = URL(fileURLWithPath: matchedPath).lastPathComponent
     let confirm = handleAllowSheetIfPresent(axApp, expectedBase: mountBase)
+    onMenuClosed?()
     if !confirm.ok {
         return FolderConnectOutcome(ok: false, mode: "", mountDir: matchedPath, foregroundSec: 0, prevAppName: prevName, error: confirm.error)
     }
@@ -1791,6 +1812,18 @@ func readModelSelectorLabel(_ mw: AXUIElement) -> String {
     return ""
 }
 
+func modelLabelMatchesTarget(_ label: String, normalizedTarget: String) -> Bool {
+    let lower = label.lowercased()
+    if lower.contains(normalizedTarget) { return true }
+    if normalizedTarget == "neon" {
+        return lower.contains("pro") || label.contains("思考") || lower.contains("thinking")
+    }
+    if normalizedTarget == "hydrogen" {
+        return lower.contains("fast") || lower.contains("flash")
+    }
+    return false
+}
+
 func ensureModelSelected(_ axApp: AXUIElement, targetModel: String) -> (ok: Bool, label: String) {
     let norm = normalizeModelTarget(targetModel)
     guard !norm.isEmpty else {
@@ -1799,7 +1832,8 @@ func ensureModelSelected(_ axApp: AXUIElement, targetModel: String) -> (ok: Bool
     }
     guard let mw = getMainWindow(axApp) else { return (false, "") }
     let cur = readModelSelectorLabel(mw)
-    if cur.lowercased().contains(norm) { return (true, cur) }
+    if cur.isEmpty { return (false, "") }
+    if modelLabelMatchesTarget(cur, normalizedTarget: norm) { return (true, cur) }
     guard let mb = axAttr(axApp, kAXMenuBarAttribute),
           let nextItem = axFind(mb as! AXUIElement, maxDepth: 4, pred: { el in
               let t = axString(el, kAXTitleAttribute)
@@ -1823,11 +1857,11 @@ func ensureModelSelected(_ axApp: AXUIElement, targetModel: String) -> (ok: Bool
         if let w2 = getMainWindow(axApp) {
             latest = readModelSelectorLabel(w2)
         }
-        if latest.lowercased().contains(norm) {
+        if modelLabelMatchesTarget(latest, normalizedTarget: norm) {
             return (true, latest)
         }
     }
-    return (latest.lowercased().contains(norm), latest)
+    return (modelLabelMatchesTarget(latest, normalizedTarget: norm), latest)
 }
 
 // MARK: - Background Prompt Input & Send
@@ -1890,7 +1924,21 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
         if dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0) {
             backupSkipped = true
         }
-        _ = verifySubmitted(timeout: kSkipPostWaitQuickVerifySec)
+        var submittedFast = verifySubmitted(timeout: max(kSkipPostWaitQuickVerifySec, 0.5))
+        if !submittedFast {
+            if !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0) {
+                backupSkipped = true
+            }
+            if let wRetry = getMainWindow(axApp),
+               let sbRetry = axFind(wRetry, maxDepth: 18, skipRoles: ["AXOutline"], pred: { axString($0, "AXIdentifier") == "send_button" }),
+               (axBool(sbRetry, kAXEnabledAttribute) ?? false) {
+                axPress(sbRetry)
+            }
+            submittedFast = verifySubmitted(timeout: 0.8)
+        }
+        if !submittedFast {
+            return (false, backupSkipped, "后台点击发送按钮后输入框未清空，任务可能未成功发出")
+        }
         return (true, backupSkipped, nil)
     }
 

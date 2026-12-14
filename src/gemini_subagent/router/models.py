@@ -93,8 +93,14 @@ class LeaseConflictError(SubagentError):
 class ChannelUnavailableError(SubagentError):
     """目标通道不可用且禁止降级异常。"""
 
-    def __init__(self, channel: str, reason: str, hint: str | None = None) -> None:
-        code = (
+    def __init__(
+        self,
+        channel: str,
+        reason: str,
+        hint: str | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        code = error_code or (
             "ERR_DESKTOP_UNAVAILABLE"
             if channel == "desktop"
             else "ERR_CLOUD_UNAVAILABLE"

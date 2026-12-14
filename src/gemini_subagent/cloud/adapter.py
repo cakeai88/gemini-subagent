@@ -92,29 +92,51 @@ def _sync_upstream_session_state(
     *,
     authuser: str | None = None,
 ) -> str:
-    """若上游 session_state.json 存在且 Cookie 指纹或 authuser 变化，清除旧 SNlM0e 并同步目标账号编号防串号。"""
+    """同步上游 session_state.json：新环境指定 authuser 时自动初始化；Cookie 指纹或 authuser 变化时彻底清空旧账号令牌与身份字段防串号。"""
     state_file = _resolve_upstream_session_state_path()
+    norm_au = str(authuser).strip() if authuser is not None and str(authuser).strip().isdigit() else None
+    created_new = False
     if not state_file.is_file():
-        return ""
-    try:
-        raw = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        return ""
-    if not isinstance(raw, dict):
-        return ""
+        if norm_au is None:
+            return ""
+        raw: dict[str, Any] = {}
+        created_new = True
+    else:
+        try:
+            loaded = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            if norm_au is None:
+                return ""
+            loaded = {}
+            created_new = True
+        if not isinstance(loaded, dict):
+            if norm_au is None:
+                return ""
+            loaded = {}
+            created_new = True
+        raw = loaded
 
     prev_fp = str(raw.get("cookie_fingerprint") or "")
     prev_au = str(raw.get("authuser") or "0").strip()
-    norm_au = str(authuser).strip() if authuser is not None and str(authuser).strip().isdigit() else None
-    au_changed = norm_au is not None and norm_au != prev_au
-    if prev_fp == cookie_fingerprint and not au_changed:
+    au_changed = norm_au is not None and (created_new or norm_au != prev_au)
+    if not created_new and prev_fp == cookie_fingerprint and not au_changed:
         return "unchanged"
 
     had_snlm0e = bool(raw.get("snlm0e") or raw.get("SNlM0e"))
-    if "snlm0e" in raw:
-        raw["snlm0e"] = ""
-    if "SNlM0e" in raw:
-        raw["SNlM0e"] = ""
+    for stale_key in (
+        "snlm0e",
+        "SNlM0e",
+        "graphql_xsrf",
+        "f_sid",
+        "server_token",
+        "email",
+        "account_masked",
+        "gaia_id",
+    ):
+        if stale_key in raw:
+            raw[stale_key] = ""
+    if "available_models" in raw and isinstance(raw["available_models"], list):
+        raw["available_models"] = []
     raw["cookie_fingerprint"] = cookie_fingerprint
     if norm_au is not None:
         raw["authuser"] = norm_au
@@ -126,6 +148,8 @@ def _sync_upstream_session_state(
         )
     except OSError:
         return "update_failed"
+    if created_new:
+        return "initialized_session_state"
     return "cleared_stale_snlm0e" if had_snlm0e else "fingerprint_updated"
 
 

@@ -57,7 +57,7 @@ def _subprocess_env() -> dict[str, str]:
     env["PATH"] = ":".join(cur)
     return env
 
-SERVER_INFO = {"name": "gemini-app", "version": "1.0.0"}
+SERVER_INFO = {"name": "gemini-app", "version": "1.1.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [

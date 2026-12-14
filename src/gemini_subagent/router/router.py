@@ -263,10 +263,20 @@ class RouteClassifier:
             )
 
         if non_degradable:
+            explicit_code = (
+                "ERR_DESKTOP_MACOS_ONLY"
+                if preferred == "desktop" and primary_health.reason == "unsupported_os"
+                else None
+            )
             raise ChannelUnavailableError(
                 preferred,
                 primary_health.reason or f"规则 {rule_id} 禁止越界降级",
-                hint="请运行 `gemini-subagent doctor --deep` 修复目标通道后再试。",
+                hint=(
+                    "Desktop 通道仅支持 macOS Gemini.app；在 Windows/Linux 请使用 Cloud 通道或本机直接编辑。"
+                    if explicit_code == "ERR_DESKTOP_MACOS_ONLY"
+                    else "请运行 `gemini-subagent doctor --deep` 修复目标通道后再试。"
+                ),
+                error_code=explicit_code,
             )
 
         if alt_health.status != HealthLevel.UNAVAILABLE:

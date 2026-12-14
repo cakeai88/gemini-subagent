@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from gemini_subagent import __version__
+
 import contextlib
 import json
 import sys
@@ -644,7 +646,7 @@ class UnifiedMCPServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": "2024-11-05",
-                    "serverInfo": {"name": "gemini-subagent", "version": "1.0.0"},
+                    "serverInfo": {"name": "gemini-subagent", "version": __version__},
                     "capabilities": {"tools": {}},
                 },
             }

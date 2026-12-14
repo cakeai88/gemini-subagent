@@ -51,6 +51,7 @@ from .models import (
     PipelineRequest,
     TaskSpec,
 )
+from gemini_subagent import __version__
 from .pipeline import SynergyPipeline
 from .router import SubagentRouter
 
@@ -71,6 +72,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="gemini-subagent",
         description="gemini-subagent 统一双通道控制平面 CLI",
     )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     # login
@@ -85,8 +92,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="指定登录来源：默认 auto（系统默认 Chromium / Chrome 优先 -> Ego Lite CDP -> 通用 CDP -> 本地文件）",
     )
     p_login.add_argument("--profile", default=None, help="可选浏览器 Profile 名称或邮箱关键词")
+    def _parse_authuser(raw: str) -> str:
+        val = str(raw).strip()
+        if not val.isdigit():
+            raise argparse.ArgumentTypeError(f"--authuser 必须为非负整数（如 0、1、2），收到: {raw!r}")
+        return val
+
     p_login.add_argument(
         "--authuser",
+        type=_parse_authuser,
         default=None,
         help="显式指定 Google 多账号编号（如 0 / 1 / 2，对应 gemini.google.com/u/<N>，便于把云端与桌面端显式绑定到不同账号）",
     )

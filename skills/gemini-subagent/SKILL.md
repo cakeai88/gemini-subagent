@@ -39,13 +39,8 @@ gemini-subagent login
 gemini-subagent doctor --json
 ```
 
-### Step 2: Prepare Isolated Worktrees for Concurrent Desktop Slots
-```bash
-git worktree add /path/to/your-project/worktrees/slot-1 -b subagent/slot-1
-git worktree add /path/to/your-project/worktrees/slot-2 -b subagent/slot-2
-git worktree add /path/to/your-project/worktrees/slot-3 -b subagent/slot-3
-git worktree add /path/to/your-project/worktrees/slot-4 -b subagent/slot-4
-```
+### Step 2: Bind Workspace & Isolate Concurrent Desktop Slots
+Bind your repository once via `gemini-subagent bind-folder --dir /path/to/your-project` (interactive guided binding). For concurrent Desktop edits, split work into **disjoint file leases** inside the same mounted repository (enforced by `LeaseConflictDetector`) or use self-contained `git clone --local` directories so macOS Seatbelt never hits an out-of-tree `.git` pointer.
 
 ### Step 3: Dispatch Up to 4 Cloud + 4 Desktop Tasks
 - Provide self-contained briefs with exact file leases, acceptance commands, and explicit non-overlap rules.

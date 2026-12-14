@@ -647,8 +647,10 @@ EXIT_CODE_CONV_LOST = 19
 STOP_HELPER_TIMEOUT_SEC = 6
 # 依据: 任务书约定最近 10 分钟(600 秒)内有心跳 .alive 更新或结果文件变大即判仍在产出
 EXTEND_ACTIVE_WINDOW_SEC = 600.0
-# 依据: 2026-12-11 任务书定每件跑完后对话留给原主人 2 小时(7200 秒)，期间仅 followup 可用，到期回池复用
+# 依据: 完工槽位默认立即回到空闲复用池（0 秒硬锁）避免反复触发 prepare-pool 弹窗抢焦点，并由 60 秒非阻塞软保护排序兜底紧接追问；可设 GEMINI_APP_RUN_RESERVE_SEC 覆写
 RESERVE_SECONDS = 0
+# 依据: 非阻塞软保护窗口（60s），完工槽位立即可复用且绝不触发 prepare-pool，但排序排在更老空闲槽位之后以保护紧随其后的 followup
+SOFT_RESERVE_SECONDS = 60.0
 # 依据: 超过 24 小时(86400 秒)的未来 reserved_until 视为脏时钟异常，由分类器惰性归零
 MAX_RESERVE_AHEAD_SECONDS = 86400.0
 # 依据: 2026-12-11 任务书定侧栏标题总长不超过 28 字，避免被侧栏截断
@@ -2206,12 +2208,13 @@ def classify_pool_slots(
                 last_used_ts = float(entry.get("last_used_ts") or 0.0)
             except (ValueError, TypeError):
                 last_used_ts = 0.0
-            usable_candidates.append((turns, last_used_ts, cid))
+            in_soft_cooldown = 1 if (turns > 0 and last_used_ts > 0.0 and 0.0 <= (now - last_used_ts) < SOFT_RESERVE_SECONDS) else 0
+            usable_candidates.append((in_soft_cooldown, turns, last_used_ts, cid))
         elif other_mount:
             excluded.add(cid)
 
-    usable_candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-    usable_idle_ids = [x[2] for x in usable_candidates]
+    usable_candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    usable_idle_ids = [x[3] for x in usable_candidates]
     busy_ids.sort()
     reserved_ids.sort()
     unhealthy_idle_ids.sort()
@@ -2325,6 +2328,43 @@ def release_pool_lease(
         pass
 
 
+def _apply_stale_preferred_pruning(
+    pool: dict,
+    stale_ids: object,
+    local_excluded: set[str] | None = None,
+) -> bool:
+    """安全淘汰确认无目录芯片的脏槽位：从未成功跑过的 turns==0 槽位立即清理，已验证健康的 turns>=1 槽位需连续 2 次未命中才淘汰。"""
+    if not isinstance(stale_ids, list) or not stale_ids:
+        return False
+    convs = pool.get("conversations", {})
+    if not isinstance(convs, dict):
+        return False
+    mutated = False
+    for scid in stale_ids:
+        if not isinstance(scid, str) or scid not in convs:
+            continue
+        entry = convs.get(scid)
+        if not isinstance(entry, dict):
+            continue
+        if local_excluded is not None:
+            local_excluded.add(scid)
+        try:
+            turns = int(entry.get("turns") or 0)
+        except (ValueError, TypeError):
+            turns = 0
+        if turns <= 0:
+            del convs[scid]
+            mutated = True
+        else:
+            misses = int(entry.get("stale_miss_count") or 0) + 1
+            if misses >= 2:
+                del convs[scid]
+            else:
+                entry["stale_miss_count"] = misses
+            mutated = True
+    return mutated
+
+
 def dispatch_new_conversation_locked(
     project_dir: Path,
     mount_dir: str,
@@ -2373,6 +2413,8 @@ def dispatch_new_conversation_locked(
         if allow_open_panel:
             helper_args.append("--allow-open-panel")
         code, resp = run_helper_json(helper_args)
+        if _apply_stale_preferred_pruning(pool, resp.get("stale_preferred_conv_ids")):
+            save_pool(pool)
         if code == 0 and resp.get("ok"):
             new_cid = resp.get("conv_id") or ""
             actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
@@ -3592,17 +3634,8 @@ def cmd_run(args) -> int:
                         helper_args,
                         timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
                     )
-                    stale_pref_ids = resp.get("stale_preferred_conv_ids") or []
-                    if isinstance(stale_pref_ids, list) and stale_pref_ids:
-                        convs_prune = pool.get("conversations", {})
-                        pruned_any = False
-                        for scid in stale_pref_ids:
-                            if isinstance(scid, str) and scid in convs_prune:
-                                del convs_prune[scid]
-                                local_excluded_convs.add(scid)
-                                pruned_any = True
-                        if pruned_any:
-                            save_pool(pool)
+                    if _apply_stale_preferred_pruning(pool, resp.get("stale_preferred_conv_ids"), local_excluded_convs):
+                        save_pool(pool)
                     if code == 0 and resp.get("ok"):
                         cid = resp.get("conv_id") or ""
                         actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
@@ -3626,6 +3659,7 @@ def cmd_run(args) -> int:
                                 "last_used_ts": time.time(),
                                 "last_done": False,
                                 "last_outcome": "running",
+                                "stale_miss_count": 0,
                             }
                             if conv_title:
                                 convs[cid]["conv_title"] = conv_title
@@ -4147,7 +4181,7 @@ def cmd_run(args) -> int:
                                             state.pop("needs_attention_since", None)
                                             touch_alive_file(task_dir, time.time())
                                             state["conv_id"] = active_conv_id
-                                            state["dispatch_mode"] = r_resp.get("dispatch_mode", "new_menu")
+                                            state["dispatch_mode"] = r_resp.get("dispatch_mode", "new_menu" if allow_folder_menu else "reuse")
                                             state["redispatch_count"] = redispatch_count
                                             state["app_state"] = "working"
                                             state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
@@ -4155,7 +4189,7 @@ def cmd_run(args) -> int:
                                             last_continue_check_ts = time.time()
                                             eprint(
                                                 f"[gemini-app-run] 任务 {task_id} 在会话 {old_cid} 连续 {MAX_CONTINUE_SEND_FAILS} 次续跑发送失败，"
-                                                f"已改开新对话 {active_conv_id} 重派（第 {redispatch_count}/{MAX_REDISPATCH_NEW_CONV} 次）。"
+                                                f"已{'改开新对话' if allow_folder_menu else '零弹窗改换槽位'} {active_conv_id} 重派（第 {redispatch_count}/{MAX_REDISPATCH_NEW_CONV} 次）。"
                                             )
                                         else:
                                             exit_code = r_code if r_code != 0 else 14

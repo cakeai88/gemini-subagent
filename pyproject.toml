@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gemini-subagent"
-version = "1.0.0"
+version = "1.1.0"
 description = "Unified dual-channel engine fusing Gemini Web deep reasoning (Cloud) with macOS Gemini.app zero-popup local execution (Desktop)."
 readme = "README.md"
 license = "MIT"

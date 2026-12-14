@@ -1406,3 +1406,60 @@ def test_zero_focus_steal_pool_defaults_and_no_silent_folder_menu(
     assert 'skipRoles: ["AXOutline"]' in swift_src
     assert "stale_preferred_conv_ids" in swift_src
     assert "onMenuClosed" in swift_src
+    assert "modelLabelMatchesTarget" in swift_src
+
+    # 6. 非阻塞 60s 软保护排序：刚完工槽位 (turns=1, 5s 前) 排在更老空闲槽位 (turns=3, 300s 前) 之后，但两者均立即可复用不触发 prepare-pool
+    now_soft = 1_800_000_500.0
+    soft_pool = {
+        "conversations": {
+            "c_just_finished": {
+                "mount_dir": str(mount_dir),
+                "user_alias": "user1",
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 1,
+                "last_used_ts": now_soft - 5.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+            "c_older_idle": {
+                "mount_dir": str(mount_dir),
+                "user_alias": "user1",
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 3,
+                "last_used_ts": now_soft - 300.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+            # v1.0.0 存量无 user_alias / 无 reserved_until 旧格式槽位平滑兼容
+            "c_v100_legacy": {
+                "mount_dir": str(mount_dir),
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 2,
+                "last_used_ts": now_soft - 500.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+        }
+    }
+    cls_soft = runner.classify_pool_slots(soft_pool, str(mount_dir), now_ts=now_soft, unfinished_convs=set(), user_alias="user1")
+    assert cls_soft["reserved_ids"] == []
+    assert cls_soft["usable_idle_ids"] == ["c_v100_legacy", "c_older_idle", "c_just_finished"]
+
+    # 7. _apply_stale_preferred_pruning：turns==0 立即清除，turns>=1 需连续 2 次未命中才淘汰
+    prune_pool = {
+        "conversations": {
+            "c_poison_0": {"mount_dir": str(mount_dir), "turns": 0, "status": "idle"},
+            "c_proven_2": {"mount_dir": str(mount_dir), "turns": 2, "status": "idle"},
+        }
+    }
+    excl_set: set[str] = set()
+    assert runner._apply_stale_preferred_pruning(prune_pool, ["c_poison_0", "c_proven_2"], excl_set) is True
+    assert "c_poison_0" not in prune_pool["conversations"]
+    assert prune_pool["conversations"]["c_proven_2"]["stale_miss_count"] == 1
+    assert excl_set == {"c_poison_0", "c_proven_2"}
+    # 第 2 次连续未命中后才淘汰 c_proven_2
+    assert runner._apply_stale_preferred_pruning(prune_pool, ["c_proven_2"], excl_set) is True
+    assert "c_proven_2" not in prune_pool["conversations"]

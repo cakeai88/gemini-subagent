@@ -849,3 +849,83 @@ def test_login_explicit_authuser_updates_upstream_rpc_prefix_and_clears_snlm0e(
     assert updated["authuser"] == "2"
     assert updated["rpc_prefix"] == "/u/2/_/BardChatUi"
     assert updated["SNlM0e"] == ""
+
+
+def test_login_authuser_fresh_install_initializes_state_and_wipes_stale_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """B1 回归门禁：全新环境无 session_state.json 时 --authuser 自动落盘，切号时清空所有旧账号令牌/身份字段，非法值被 CLI 拒绝。"""
+    agx_dir = tmp_path / "fresh_agx"
+    monkeypatch.setenv("AGX_HOME", str(agx_dir))
+    monkeypatch.setenv("SUBAGENT_HOME", str(tmp_path / "sub_home"))
+    monkeypatch.setenv("SUBAGENT_CLOUD_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("GEMINI_SUBAGENT_CONFIG_DIR", str(tmp_path / "cfg"))
+
+    parser = build_parser()
+    # 非法 --authuser 必须被 argparse 直接拒绝
+    with pytest.raises(SystemExit) as bad_au:
+        parser.parse_args(["login", "--stdin", "--authuser", "abc"])
+    assert bad_au.value.code == 2
+
+    # 全新环境无 session_state.json，指定 --authuser 2 必须自动初始化
+    args = parser.parse_args(["login", "--stdin", "--authuser", "2", "--json"])
+    rc = _run_login(args, stdin_reader=lambda: '{"__Secure-1PSID": "au2_f1", "SAPISID": "sapi_f1"}')
+    assert rc == 0
+    _ = capsys.readouterr()
+    state_file = agx_dir / "session_state.json"
+    assert state_file.is_file()
+    st1 = json.loads(state_file.read_text(encoding="utf-8"))
+    assert st1["authuser"] == "2"
+    assert st1["rpc_prefix"] == "/u/2/_/BardChatUi"
+
+    # 写入旧账号敏感缓存字段后切换到 --authuser 3，必须全部清零防串号
+    st1.update(
+        {
+            "SNlM0e": "old_sn",
+            "graphql_xsrf": "old_gql",
+            "f_sid": "old_fsid",
+            "server_token": "old_srv",
+            "email": "old@example.com",
+            "account_masked": "old....test",
+            "gaia_id": "12345",
+            "available_models": [{"id": "old"}],
+        }
+    )
+    state_file.write_text(json.dumps(st1), encoding="utf-8")
+    args2 = parser.parse_args(["login", "--stdin", "--authuser", "3", "--json"])
+    rc2 = _run_login(args2, stdin_reader=lambda: '{"__Secure-1PSID": "au3_f2", "SAPISID": "sapi_f2"}')
+    assert rc2 == 0
+    _ = capsys.readouterr()
+    st2 = json.loads(state_file.read_text(encoding="utf-8"))
+    assert st2["authuser"] == "3"
+    assert st2["rpc_prefix"] == "/u/3/_/BardChatUi"
+    for k in ("SNlM0e", "graphql_xsrf", "f_sid", "server_token", "email", "account_masked", "gaia_id"):
+        assert st2[k] == ""
+    assert st2["available_models"] == []
+
+
+def test_router_non_macos_desktop_raises_err_desktop_macos_only() -> None:
+    """M3 回归门禁：在 Windows/Linux 上强派 Desktop 通道必须返回 ERR_DESKTOP_MACOS_ONLY。"""
+    from gemini_subagent.router.models import ChannelType, FileLease, LeaseMode, TaskSpec
+
+    class _CloudHealthy:
+        def health_probe(self, *, deep: bool = False) -> ChannelHealth:
+            return ChannelHealth(channel="cloud", status=HealthLevel.HEALTHY)
+
+    router = SubagentRouter(
+        cloud_adapter=_CloudHealthy(),
+        desktop_adapter=None,
+        platform_override="win32",
+        lazy_load=False,
+    )
+    task = TaskSpec(
+        task_id="win_desk",
+        prompt="修改本地代码",
+        channel=ChannelType.DESKTOP,
+        leases=[FileLease("src/app.py", LeaseMode.WRITE_EXCLUSIVE)],
+    )
+    with pytest.raises(ChannelUnavailableError) as ei:
+        router.dispatch(task)
+    assert ei.value.error_code == "ERR_DESKTOP_MACOS_ONLY"
