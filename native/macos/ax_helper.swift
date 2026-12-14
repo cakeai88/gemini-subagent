@@ -106,6 +106,11 @@ struct JSONResult: Codable {
     var model_readable: Bool?
     var composer_ready: Bool?
     var stale_preferred_conv_ids: [String]?
+    var deleted_ids: [String]?
+    var not_found_ids: [String]?
+    var skipped_busy_ids: [String]?
+    var failed_ids: [String]?
+    var deleted_count: Int?
     var step_timings_ms: [String: Double]?
 }
 
@@ -3738,6 +3743,298 @@ if cmd == "rename-conv" {
         sidebar_desc: descAfter,
         renamed: true,
         conv_title: newTitle
+    ))
+}
+
+func isDeleteMenuItem(title: String, desc: String) -> Bool {
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let d = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+    let tl = t.lowercased()
+    let dl = d.lowercased()
+    return t == "删除" || d == "删除" || tl == "delete" || dl == "delete" ||
+           t == "删除对话" || d == "删除对话" || tl == "delete chat" || dl == "delete chat"
+}
+
+func isDeleteConfirmButton(id: String, title: String, desc: String, enabled: Bool?) -> Bool {
+    if enabled == false { return false }
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let d = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+    let tl = t.lowercased()
+    let dl = d.lowercased()
+    if t == "删除" || d == "删除" || tl == "delete" || dl == "delete" {
+        return true
+    }
+    if id == "action-button-1" && (t.contains("删") || d.contains("删") || tl.contains("del") || dl.contains("del")) {
+        return true
+    }
+    return false
+}
+
+enum DeleteConvOutcome {
+    case deleted
+    case notFound
+    case skippedBusy
+    case failed(String)
+}
+
+func deleteSingleConversation(_ axApp: AXUIElement, convId: String) -> DeleteConvOutcome {
+    dismissStaleDialogs(axApp)
+    let search = findSidebarConversationWithScroll(axApp, convId: convId)
+    guard let item = search.item else {
+        return .notFound
+    }
+    if isSidebarItemBusyOrNeedsAttention(item.desc) {
+        return .skippedBusy
+    }
+    guard let mw0 = getMainWindow(axApp) else {
+        return .failed("无法获取 Gemini 主窗口")
+    }
+    let btnNow = axFind(mw0, maxDepth: 16, pred: {
+        axString($0, kAXRoleAttribute) == "AXButton" && axString($0, "AXIdentifier") == convId
+    }) ?? item.element
+    if isSidebarItemBusyOrNeedsAttention(axString(btnNow, kAXDescriptionAttribute)) {
+        return .skippedBusy
+    }
+
+    _ = axPress(btnNow)
+    usleep(220_000)
+
+    guard let mw = getMainWindow(axApp) else {
+        return .failed("选中会话后未能获取主窗口")
+    }
+    // 二次校验：若右侧存在 stop_button，严禁删除运行中的会话
+    if axFind(mw, maxDepth: 18, skipRoles: ["AXOutline"], pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
+        return .skippedBusy
+    }
+
+    guard let moreBtn = axFind(mw, maxDepth: 10, skipRoles: ["AXOutline"], pred: {
+        axString($0, "AXIdentifier") == "more_button"
+    }) else {
+        return .failed("未找到顶部工具栏更多操作按钮(more_button)")
+    }
+
+    let sem = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInteractive).async {
+        AXUIElementSetMessagingTimeout(moreBtn, 3.0)
+        _ = AXUIElementPerformAction(moreBtn, kAXPressAction as CFString)
+        sem.signal()
+    }
+
+    var openedMenu: AXUIElement? = nil
+    var deleteItem: AXUIElement? = nil
+    _ = waitUntil(timeoutSec: 1.8, intervalMs: 25) {
+        var menus: [AXUIElement] = []
+        if let w = getMainWindow(axApp) {
+            axFindAll(w, maxDepth: 10, skipRoles: ["AXOutline"], pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+        }
+        if menus.isEmpty {
+            for ch in axChildren(axApp) {
+                let r = axString(ch, kAXRoleAttribute)
+                if r == "AXMenu" { menus.append(ch) }
+                else if r != "AXMenuBar" {
+                    axFindAll(ch, maxDepth: 6, skipRoles: ["AXOutline"], pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+                }
+            }
+        }
+        for m in menus {
+            var items: [AXUIElement] = []
+            axFindAll(m, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &items)
+            if let hit = items.first(where: { isDeleteMenuItem(title: axString($0, kAXTitleAttribute), desc: axString($0, kAXDescriptionAttribute)) }) {
+                openedMenu = m
+                deleteItem = hit
+                return true
+            }
+        }
+        return false
+    }
+
+    guard let menu = openedMenu, let delItem = deleteItem else {
+        if let m = openedMenu { _ = axCancel(m) }
+        _ = sem.wait(timeout: .now() + 1.0)
+        return .failed("更多操作菜单中未找到「删除/Delete」菜单项")
+    }
+
+    let pressErr = axPress(delItem)
+    if pressErr != .success {
+        _ = axCancel(menu)
+        _ = sem.wait(timeout: .now() + 1.0)
+        return .failed("点击菜单「删除」失败（AXError \(pressErr.rawValue)）")
+    }
+    _ = sem.wait(timeout: .now() + 2.0)
+
+    // 等待确认弹窗（AXSheet / AXDialog）并点击「删除」确认按钮
+    var confirmBtn: AXUIElement? = nil
+    _ = waitUntil(timeoutSec: 2.0, intervalMs: 30) {
+        guard let w = getMainWindow(axApp) else { return false }
+        var sheets: [AXUIElement] = []
+        axFindAll(w, maxDepth: 6, skipRoles: ["AXOutline"], pred: {
+            let r = axString($0, kAXRoleAttribute)
+            return r == "AXSheet" || r == "AXDialog"
+        }, out: &sheets)
+        for sh in sheets {
+            var btns: [AXUIElement] = []
+            axFindAll(sh, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXButton" }, out: &btns)
+            if let btn = btns.first(where: {
+                isDeleteConfirmButton(
+                    id: axString($0, "AXIdentifier"),
+                    title: axString($0, kAXTitleAttribute),
+                    desc: axString($0, kAXDescriptionAttribute),
+                    enabled: axBool($0, kAXEnabledAttribute)
+                )
+            }) {
+                confirmBtn = btn
+                return true
+            }
+        }
+        return false
+    }
+
+    if confirmBtn != nil {
+        // 等待 AXSheet 展开动画就绪（220ms），避免在动画首帧触发 AXError -25205，并在需要时重定位按钮最多重试 3 次
+        usleep(220_000)
+        var lastCerr: AXError = .failure
+        var sheetClosed = false
+        for _ in 0..<3 {
+            guard let wNow = getMainWindow(axApp) else {
+                sheetClosed = true
+                break
+            }
+            var sheetsNow: [AXUIElement] = []
+            axFindAll(wNow, maxDepth: 6, skipRoles: ["AXOutline"], pred: {
+                let r = axString($0, kAXRoleAttribute)
+                return r == "AXSheet" || r == "AXDialog"
+            }, out: &sheetsNow)
+            if sheetsNow.isEmpty {
+                sheetClosed = true
+                break
+            }
+            var freshBtn: AXUIElement? = nil
+            for sh in sheetsNow {
+                var btns: [AXUIElement] = []
+                axFindAll(sh, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXButton" }, out: &btns)
+                if let b = btns.first(where: {
+                    isDeleteConfirmButton(
+                        id: axString($0, "AXIdentifier"),
+                        title: axString($0, kAXTitleAttribute),
+                        desc: axString($0, kAXDescriptionAttribute),
+                        enabled: axBool($0, kAXEnabledAttribute)
+                    )
+                }) {
+                    freshBtn = b
+                    break
+                }
+            }
+            guard let bPress = freshBtn else {
+                usleep(120_000)
+                continue
+            }
+            lastCerr = axPress(bPress)
+            sheetClosed = waitUntil(timeoutSec: 1.2, intervalMs: 40) {
+                guard let w2 = getMainWindow(axApp) else { return true }
+                return axFind(w2, maxDepth: 6, skipRoles: ["AXOutline"], pred: {
+                    let r = axString($0, kAXRoleAttribute)
+                    return r == "AXSheet" || r == "AXDialog"
+                }) == nil
+            }
+            if sheetClosed { break }
+            usleep(150_000)
+        }
+        if !sheetClosed {
+            dismissStaleDialogs(axApp)
+            return .failed("点击删除确认按钮失败（AXError \(lastCerr.rawValue)）")
+        }
+    }
+
+    // 确认侧边栏已移除该 convId（短暂轮询等待 UI 刷新）
+    let gone = waitUntil(timeoutSec: 2.0, intervalMs: 50) {
+        guard let w = getMainWindow(axApp) else { return true }
+        return !listSidebarConversations(w).contains(where: { $0.id == convId })
+    }
+    return gone ? .deleted : .failed("点击删除后侧边栏仍存在会话 \(convId)")
+}
+
+if cmd == "delete-conv" || cmd == "delete-convs" {
+    var targetConvIds: [String] = []
+    var i = 1
+    while i < args.count {
+        if args[i] == "--conv-id", i + 1 < args.count {
+            let cid = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cid.isEmpty && !targetConvIds.contains(cid) {
+                targetConvIds.append(cid)
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if targetConvIds.isEmpty {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "\(cmd) 需要至少一个 --conv-id 参数"))
+    }
+    guard let app = getGeminiApp() else {
+        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行", gemini_running: false))
+    }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
+        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini 主窗口或侧边栏不可用", gemini_running: true))
+    }
+    let origScroll = readSidebarScrollPos(mw)
+    let prevFront = NSWorkspace.shared.frontmostApplication
+    var deletedIds: [String] = []
+    var notFoundIds: [String] = []
+    var skippedBusyIds: [String] = []
+    var failedIds: [String] = []
+    var lastErr: String? = nil
+
+    // 单趟自顶向下扫描（最多 10 步），避免对已不存在的 convId 重复 25 步全表滚动
+    var remaining = Set(targetConvIds)
+    let sweepSteps: [Double] = [0.0, 0.08, 0.16, 0.24, 0.32, 0.42, 0.55, 0.70, 0.85, 1.0]
+    for stepPos in sweepSteps {
+        if remaining.isEmpty { break }
+        guard let mwStep = getMainWindow(axApp) else { break }
+        if stepPos > 0.0 || (readSidebarScrollPos(mwStep) ?? 0.0) > 0.02 {
+            _ = setSidebarScrollPos(mwStep, value: stepPos)
+            usleep(kSidebarScrollSettleUs)
+        }
+        guard let mwVis = getMainWindow(axApp) else { break }
+        let visibleIds = listSidebarConversations(mwVis).map { $0.id }.filter { remaining.contains($0) }
+        for cid in visibleIds {
+            remaining.remove(cid)
+            switch deleteSingleConversation(axApp, convId: cid) {
+            case .deleted:
+                deletedIds.append(cid)
+            case .notFound:
+                notFoundIds.append(cid)
+            case .skippedBusy:
+                skippedBusyIds.append(cid)
+            case .failed(let msg):
+                failedIds.append(cid)
+                lastErr = msg
+            }
+        }
+    }
+    for cid in targetConvIds where remaining.contains(cid) {
+        notFoundIds.append(cid)
+    }
+
+    if let os = origScroll, let mwEnd = getMainWindow(axApp) {
+        _ = setSidebarScrollPos(mwEnd, value: os)
+    }
+    if let pf = prevFront {
+        _ = restorePreviousNonGeminiApp(pf, geminiPID: app.processIdentifier)
+    }
+    let allOk = failedIds.isEmpty
+    emitAndExit(JSONResult(
+        ok: allOk,
+        code: allOk ? 0 : 14,
+        message: "批量删除完成：已删 \(deletedIds.count) 条，未找到 \(notFoundIds.count) 条，跳过运行中 \(skippedBusyIds.count) 条，失败 \(failedIds.count) 条",
+        error: lastErr,
+        gemini_running: true,
+        conv_id: targetConvIds.count == 1 ? targetConvIds[0] : nil,
+        deleted_ids: deletedIds,
+        not_found_ids: notFoundIds,
+        skipped_busy_ids: skippedBusyIds,
+        failed_ids: failedIds,
+        deleted_count: deletedIds.count
     ))
 }
 

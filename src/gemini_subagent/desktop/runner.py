@@ -2038,6 +2038,10 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
             cid,
         ))
     pruned = 0
+    pending_del = pool.get("_pending_delete_ids")
+    if not isinstance(pending_del, list):
+        pending_del = []
+    pending_set = {x for x in pending_del if isinstance(x, str) and x}
     for entries in by_account_mount.values():
         if len(entries) <= limit:
             continue
@@ -2046,6 +2050,13 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
             if cid in convs:
                 del convs[cid]
                 pruned += 1
+                if cid not in pending_set:
+                    pending_del.append(cid)
+                    pending_set.add(cid)
+    if pending_del:
+        pool["_pending_delete_ids"] = pending_del[-100:]
+    elif "_pending_delete_ids" in pool:
+        pool["_pending_delete_ids"] = []
     return pruned
 
 
@@ -2324,8 +2335,16 @@ def release_pool_lease(
                     reserve_sec = get_reserve_sec()
                     entry["reserved_until"] = (now + reserve_sec) if reserve_sec > 0 else 0.0
                 save_pool(pool)
+                pending_snapshot = list(pool.get("_pending_delete_ids") or [])
+            else:
+                pending_snapshot = []
     except OSError:
-        pass
+        pending_snapshot = []
+    if pending_snapshot and os.environ.get("GEMINI_APP_RUN_AUTO_DELETE_EXCESS", "1") != "0":
+        try:
+            drain_pending_delete_ids(max_batch=5)
+        except Exception:
+            pass
 
 
 def _apply_stale_preferred_pruning(
@@ -3087,6 +3106,512 @@ def cmd_pool_free(args) -> int:
             )
     return 0 if free_count > 0 else 1
 
+
+
+def _load_all_task_records() -> list[dict]:
+    records: list[dict] = []
+    if not TASKS_DIR.is_dir():
+        return records
+    for path in sorted(TASKS_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            records.append(data)
+    return records
+
+
+def select_cleanup_conv_ids(
+    pool: dict,
+    task_records: list[dict],
+    *,
+    target_date: str | None = None,
+    all_tracked: bool = False,
+    mount_dir: str = "",
+    user_alias: str = "",
+    keep_slots: int = 4,
+    now_ts: float | None = None,
+) -> dict:
+    """安全筛选待批量删除的自动化会话 ID（严格仅限本工具追踪的会话，绝不触碰人类私聊与活跃 busy 任务）。"""
+    date_str = "" if all_tracked else (target_date or datetime.date.today().isoformat()).strip()
+    mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
+    target_alias = str(user_alias or "").strip()
+    keep_n = max(0, int(keep_slots))
+    now = float(time.time() if now_ts is None else now_ts)
+
+    convs = pool.get("conversations", {})
+    if not isinstance(convs, dict):
+        convs = {}
+
+    # 1. 识别所有活跃 busy 会话（绝对禁止删除）
+    protected_busy: set[str] = set()
+    for cid, entry in convs.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            bpid = int(entry.get("busy_pid") or 0)
+        except (ValueError, TypeError):
+            bpid = 0
+        if entry.get("status") == "busy" and pid_alive(bpid):
+            protected_busy.add(cid)
+
+    # 2. 确定要保留的健康复用池槽位（按 turns 升序、最近使用降序优先保留健康低轮数槽位）
+    keep_candidates: list[tuple[int, int, float, str]] = []
+    for cid, entry in convs.items():
+        if cid in protected_busy or not isinstance(entry, dict):
+            continue
+        e_alias = str(entry.get("user_alias") or "").strip()
+        if target_alias and e_alias and e_alias != target_alias:
+            continue
+        emount = os.path.realpath(str(entry.get("mount_dir") or "")) if entry.get("mount_dir") else ""
+        if mount_canon and emount and emount != mount_canon:
+            continue
+        last_done = entry.get("last_done")
+        last_outcome = str(entry.get("last_outcome") or "")
+        healthy = (last_done is not False) and (last_outcome in ("", "done"))
+        if not healthy:
+            continue
+        try:
+            turns = int(entry.get("turns") or 0)
+        except (ValueError, TypeError):
+            turns = 0
+        try:
+            ts = float(entry.get("last_used_ts") or 0.0)
+        except (ValueError, TypeError):
+            ts = 0.0
+        keep_candidates.append((0, turns, -ts, cid))
+    keep_candidates.sort()
+    kept_pool_ids = [x[3] for x in keep_candidates[:keep_n]]
+    kept_set = set(kept_pool_ids)
+
+    # 3. 汇总候选集合：tasks/*.json + conv_pool.json + _pending_delete_ids
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add_candidate(cid: str) -> None:
+        if not cid or cid in seen or cid in protected_busy or cid in kept_set:
+            return
+        seen.add(cid)
+        candidates.append(cid)
+
+    # 3a. 已被池淘汰但尚未从 Gemini.app 删除的溢出槽位（始终纳入清理）
+    pending_overflow: list[str] = []
+    for cid in pool.get("_pending_delete_ids") or []:
+        if isinstance(cid, str) and cid and cid not in protected_busy and cid not in kept_set:
+            pending_overflow.append(cid)
+            _add_candidate(cid)
+
+    # 3b. tasks/*.json 中记录的自动化会话（精准按日期、目录、账号过滤）
+    for rec in task_records:
+        cid = str(rec.get("conv_id") or "").strip()
+        if not cid:
+            continue
+        rec_alias = str(rec.get("user_alias") or "").strip()
+        if target_alias and rec_alias and rec_alias != target_alias:
+            continue
+        rec_mount = str(rec.get("mount_dir") or rec.get("dir") or "").strip()
+        if mount_canon and rec_mount and os.path.realpath(rec_mount) != mount_canon:
+            continue
+        if date_str:
+            started_at = str(rec.get("started_at") or "").strip()
+            if not started_at.startswith(date_str):
+                continue
+        _add_candidate(cid)
+
+    # 3c. conv_pool.json 中未进入 kept_set 的剩余空闲/异常槽位
+    for cid, entry in convs.items():
+        if cid in protected_busy or cid in kept_set or not isinstance(entry, dict):
+            continue
+        e_alias = str(entry.get("user_alias") or "").strip()
+        if target_alias and e_alias and e_alias != target_alias:
+            continue
+        emount = os.path.realpath(str(entry.get("mount_dir") or "")) if entry.get("mount_dir") else ""
+        if mount_canon and emount and emount != mount_canon:
+            continue
+        if date_str:
+            try:
+                ts = float(entry.get("last_used_ts") or 0.0)
+            except (ValueError, TypeError):
+                ts = 0.0
+            if ts > 0:
+                used_date = datetime.datetime.fromtimestamp(ts).date().isoformat()
+                if used_date != date_str:
+                    continue
+        _add_candidate(cid)
+
+    return {
+        "target_date": date_str or "ALL_TRACKED",
+        "mount_dir": mount_canon,
+        "user_alias": target_alias,
+        "keep_slots": keep_n,
+        "candidate_ids": candidates,
+        "kept_pool_ids": kept_pool_ids,
+        "protected_busy_ids": sorted(protected_busy),
+        "pending_overflow_ids": pending_overflow,
+        "evaluated_at": now,
+    }
+
+
+def _remove_convs_from_pool_locked(pool: dict, conv_ids: list[str]) -> bool:
+    if not conv_ids:
+        return False
+    target_set = set(conv_ids)
+    changed = False
+    convs = pool.get("conversations")
+    if isinstance(convs, dict):
+        for cid in list(target_set):
+            if cid in convs:
+                del convs[cid]
+                changed = True
+    pending = pool.get("_pending_delete_ids")
+    if isinstance(pending, list):
+        new_pending = [x for x in pending if x not in target_set]
+        if len(new_pending) != len(pending):
+            pool["_pending_delete_ids"] = new_pending
+            changed = True
+    return changed
+
+
+
+def _read_local_gemini_cookie_header() -> tuple[str, str]:
+    candidates: list[Path] = []
+    for env_key in ("GEMINI_SUBAGENT_CONFIG_DIR", "AGX_HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            candidates.append(Path(val).expanduser() / "cookie.txt")
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    cfg_root = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    candidates.append(cfg_root / "gemini-subagent" / "cookie.txt")
+    candidates.append(cfg_root / "agx" / "cookie.txt")
+    seen: set[Path] = set()
+    for p in candidates:
+        rp_c = p.expanduser()
+        if rp_c in seen or not rp_c.is_file():
+            continue
+        seen.add(rp_c)
+        try:
+            txt = rp_c.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if "__Secure-1PSID=" in txt:
+            line = txt.splitlines()[0].strip()
+            if line:
+                return line, str(rp_c)
+    return "", ""
+
+
+def _http_batch_delete_convs(
+    conv_ids: list[str],
+    *,
+    authuser: str | None = None,
+    max_workers: int = 10,
+    timeout_sec: float = 15.0,
+) -> dict:
+    """纯 HTTP 并发调用 Gemini Web batchexecute (GzXR5e) 批量删除会话（秒级完成，零 GUI / 零抢焦点）。"""
+    import concurrent.futures
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    t0 = time.time()
+    cookie_header, cookie_src = _read_local_gemini_cookie_header()
+    if not cookie_header:
+        return {"ok": False, "transport": "http_gzxr5e", "error": "no_local_cookie_txt", "deleted_ids": [], "failed_ids": list(conv_ids)}
+
+    au = str(authuser if authuser is not None else os.environ.get("GEMINI_APP_RUN_DELETE_AUTHUSER", "0")).strip()
+    if not au.isdigit():
+        au = "0"
+    ua = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    app_url = f"https://gemini.google.com/u/{au}/app" if au != "0" else "https://gemini.google.com/app"
+    rpc_prefix = f"/u/{au}/_/BardChatUi" if au != "0" else "/_/BardChatUi"
+    try:
+        req = urllib.request.Request(
+            app_url,
+            headers={"Cookie": cookie_header, "User-Agent": ua, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+    except Exception as exc:
+        return {"ok": False, "transport": "http_gzxr5e", "authuser": au, "error": f"fetch_app_failed:{exc}", "deleted_ids": [], "failed_ids": list(conv_ids)}
+
+    def _wiz(key: str) -> str:
+        m = re.search(rf'"{re.escape(key)}"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', html)
+        if not m:
+            return ""
+        try:
+            return json.loads(f'"{m.group(1)}"')
+        except Exception:
+            return m.group(1)
+
+    snlm0e = _wiz("SNlM0e")
+    bl = _wiz("cfb2h")
+    fsid = _wiz("FdrFJe")
+    if not snlm0e:
+        return {"ok": False, "transport": "http_gzxr5e", "authuser": au, "error": "snlm0e_missing_or_expired", "deleted_ids": [], "failed_ids": list(conv_ids)}
+
+    def _del_one(raw_cid: str) -> tuple[str, bool, str]:
+        bare = raw_cid[len("sidebar.conversation."):] if raw_cid.startswith("sidebar.conversation.") else raw_cid
+        if not bare:
+            return raw_cid, False, "empty_id"
+        payload = json.dumps([bare], separators=(",", ":"))
+        freq = json.dumps([[["GzXR5e", payload, None, "generic"]]], separators=(",", ":"))
+        body = urllib.parse.urlencode({"f.req": freq, "at": snlm0e}).encode("utf-8")
+        qs = urllib.parse.urlencode({"rpcids": "GzXR5e", "bl": bl, "f.sid": fsid, "hl": "zh-CN", "rt": "c"})
+        url = f"https://gemini.google.com{rpc_prefix}/data/batchexecute?{qs}"
+        dreq = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Cookie": cookie_header,
+                "User-Agent": ua,
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "Origin": "https://gemini.google.com",
+                "Referer": "https://gemini.google.com/",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(dreq, timeout=timeout_sec) as dresp:
+                txt = dresp.read().decode("utf-8", errors="replace")
+                ok_one = getattr(dresp, "status", 200) == 200 and "GzXR5e" in txt and '["er",' not in txt
+                return raw_cid, ok_one, "" if ok_one else txt[:120]
+        except Exception as exc:
+            return raw_cid, False, str(exc)[:120]
+
+    deleted_ids: list[str] = []
+    failed_ids: list[str] = []
+    last_err = ""
+    workers = max(1, min(int(max_workers), len(conv_ids), 16))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for raw_cid, ok_one, err_one in ex.map(_del_one, conv_ids):
+            if ok_one:
+                deleted_ids.append(raw_cid)
+            else:
+                failed_ids.append(raw_cid)
+                if err_one:
+                    last_err = err_one
+    return {
+        "ok": len(failed_ids) == 0,
+        "transport": "http_gzxr5e",
+        "authuser": au,
+        "cookie_source": cookie_src,
+        "elapsed_ms": int((time.time() - t0) * 1000),
+        "deleted_ids": deleted_ids,
+        "not_found_ids": [],
+        "skipped_busy_ids": [],
+        "failed_ids": failed_ids,
+        "deleted_count": len(deleted_ids),
+        "error": last_err or None,
+    }
+
+
+def drain_pending_delete_ids(max_batch: int = 12) -> dict:
+    """后台秒级批量删除已被槽位池淘汰的溢出对话：优先纯 HTTP GzXR5e（约 1 秒），无本地 Cookie 时回落单趟 AX。"""
+    ensure_state_dirs()
+    with fair_lock("delete-convs-auto", LOCK_PRIORITY_LOW):
+        pool = load_pool()
+        pending = [x for x in (pool.get("_pending_delete_ids") or []) if isinstance(x, str) and x]
+        if not pending:
+            return {"ok": True, "transport": "none", "deleted_ids": [], "not_found_ids": [], "skipped_busy_ids": [], "failed_ids": []}
+        convs = pool.get("conversations", {})
+        active_busy = {
+            cid for cid, e in (convs.items() if isinstance(convs, dict) else [])
+            if isinstance(e, dict) and e.get("status") == "busy" and pid_alive(int(e.get("busy_pid") or 0))
+        }
+        batch = [cid for cid in pending if cid not in active_busy][: max(1, int(max_batch))]
+        if not batch:
+            return {"ok": True, "transport": "none", "deleted_ids": [], "not_found_ids": [], "skipped_busy_ids": list(active_busy), "failed_ids": []}
+
+        # 优先纯 HTTP GzXR5e 秒级并发删除（零 GUI / 零抢焦点）
+        http_res = _http_batch_delete_convs(batch)
+        if http_res.get("ok") or http_res.get("deleted_ids"):
+            done_ids = list(http_res.get("deleted_ids") or [])
+            if done_ids and _remove_convs_from_pool_locked(pool, done_ids):
+                save_pool(pool)
+            return http_res
+
+        argv = ["delete-convs"]
+        for cid in batch:
+            argv += ["--conv-id", cid]
+        code, resp = run_helper_json(argv, timeout_sec=min(45.0, max(15.0, 5.0 * len(batch))))
+        done_ids = list(resp.get("deleted_ids") or []) + list(resp.get("not_found_ids") or [])
+        if done_ids and _remove_convs_from_pool_locked(pool, done_ids):
+            save_pool(pool)
+        return {
+            "ok": code == 0 and bool(resp.get("ok")),
+            "transport": "ax_fallback",
+            "deleted_ids": list(resp.get("deleted_ids") or []),
+            "not_found_ids": list(resp.get("not_found_ids") or []),
+            "skipped_busy_ids": list(resp.get("skipped_busy_ids") or []),
+            "failed_ids": list(resp.get("failed_ids") or []),
+        }
+
+
+def cmd_delete_conv(args) -> int:
+    cid = (getattr(args, "conv_id", None) or "").strip()
+    if not cid:
+        eprint("错误：delete-conv 必须指定 --conv-id <会话ID>")
+        return 2
+    ensure_state_dirs()
+    with fair_lock("delete-conv", LOCK_PRIORITY_LOW):
+        pool = load_pool()
+        if reap_dead_pool_leases(pool):
+            save_pool(pool)
+        entry = (pool.get("conversations") or {}).get(cid)
+        if isinstance(entry, dict) and entry.get("status") == "busy" and pid_alive(int(entry.get("busy_pid") or 0)):
+            out = {"ok": False, "code": 13, "error": f"会话 {cid} 正在运行中，禁止删除", "skipped_busy_ids": [cid]}
+            print(json.dumps(out, ensure_ascii=False))
+            return 13
+        code, resp = run_helper_json(["delete-conv", "--conv-id", cid], timeout_sec=20.0)
+        done_ids = list(resp.get("deleted_ids") or []) + list(resp.get("not_found_ids") or [])
+        if done_ids and _remove_convs_from_pool_locked(pool, done_ids):
+            save_pool(pool)
+    if getattr(args, "json", False):
+        print(json.dumps(resp, ensure_ascii=False))
+    else:
+        print(resp.get("message") or resp.get("error") or f"exit {code}")
+    return 0 if (code == 0 and resp.get("ok")) else (code or 14)
+
+
+def cmd_cleanup_convs(args) -> int:
+    """批量清理当天（或指定日期/全部已追踪）未复用与溢出自动化会话，释放 Gemini.app 侧栏与内存。"""
+    ensure_state_dirs()
+    all_tracked = bool(getattr(args, "all_tracked", False))
+    target_date = (getattr(args, "date", None) or "").strip() or None
+    mount_dir = str(Path(args.dir).expanduser().resolve()) if getattr(args, "dir", None) else ""
+    keep_slots = int(getattr(args, "keep", 4) if getattr(args, "keep", None) is not None else 4)
+    dry_run = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "json", False))
+
+    active_alias = ""
+    try:
+        rc_a, resp_a = run_helper_json(["resolve-mount", "--dir", mount_dir or str(Path.home())], timeout_sec=8.0)
+        if rc_a == 0 and isinstance(resp_a, dict):
+            active_alias = str(resp_a.get("active_user_alias") or "").strip()
+    except Exception:
+        active_alias = ""
+
+    with fair_lock("cleanup-convs", LOCK_PRIORITY_LOW):
+        pool = load_pool()
+        if reap_dead_pool_leases(pool):
+            save_pool(pool)
+        records = _load_all_task_records()
+        plan = select_cleanup_conv_ids(
+            pool,
+            records,
+            target_date=target_date,
+            all_tracked=all_tracked,
+            mount_dir=mount_dir,
+            user_alias=active_alias,
+            keep_slots=keep_slots,
+        )
+        candidates = plan["candidate_ids"]
+        if dry_run or not candidates:
+            result = {
+                "ok": True,
+                "dry_run": dry_run,
+                "target_date": plan["target_date"],
+                "active_user_alias": active_alias,
+                "keep_slots": plan["keep_slots"],
+                "kept_pool_ids": plan["kept_pool_ids"],
+                "protected_busy_ids": plan["protected_busy_ids"],
+                "candidate_ids": candidates,
+                "deleted_ids": [],
+                "not_found_ids": [],
+                "skipped_busy_ids": [],
+                "failed_ids": [],
+                "deleted_count": 0,
+                "message": (
+                    f"[dry-run] 计划清理 {len(candidates)} 条会话（保留复用池 {len(plan['kept_pool_ids'])} 条，保护运行中 {len(plan['protected_busy_ids'])} 条）"
+                    if dry_run
+                    else f"无需清理：当前匹配日期 {plan['target_date']} 无冗余自动化会话（保留复用池 {len(plan['kept_pool_ids'])} 条，保护运行中 {len(plan['protected_busy_ids'])} 条）"
+                ),
+            }
+            if as_json:
+                print(json.dumps(result, ensure_ascii=False))
+            else:
+                print(result["message"])
+            return 0
+
+        # 1. 优先走纯 Web HTTP batchexecute (GzXR5e) 并发批量删除（15 条约 1 秒，零 GUI / 零抢焦点）
+        deleted_ids: list[str] = []
+        not_found_ids: list[str] = []
+        skipped_busy_ids: list[str] = []
+        failed_ids: list[str] = []
+        last_err = ""
+        transport_used = "http_gzxr5e"
+        ax_only = bool(getattr(args, "ax_only", False))
+        explicit_authuser = getattr(args, "authuser", None)
+        remaining_for_ax = list(candidates)
+
+        if not ax_only:
+            http_res = _http_batch_delete_convs(candidates, authuser=explicit_authuser)
+            if http_res.get("ok") or http_res.get("deleted_ids"):
+                deleted_ids.extend(http_res.get("deleted_ids") or [])
+                remaining_for_ax = list(http_res.get("failed_ids") or [])
+                if deleted_ids and _remove_convs_from_pool_locked(pool, deleted_ids):
+                    save_pool(pool)
+                if not remaining_for_ax:
+                    last_err = ""
+            else:
+                transport_used = "ax_fallback"
+
+        # 2. 仅在无可用 Web Cookie、显式 --ax-only 或存在少量 HTTP 失败项时回落单趟 AX 删除
+        if remaining_for_ax:
+            if not deleted_ids:
+                transport_used = "ax_fallback"
+            else:
+                transport_used = "http_gzxr5e+ax_fallback"
+            batch_size = 12
+            for idx in range(0, len(remaining_for_ax), batch_size):
+                chunk = remaining_for_ax[idx : idx + batch_size]
+                argv = ["delete-convs"]
+                for cid in chunk:
+                    argv += ["--conv-id", cid]
+                code, resp = run_helper_json(argv, timeout_sec=max(30.0, 6.0 * len(chunk)))
+                deleted_ids.extend(resp.get("deleted_ids") or [])
+                not_found_ids.extend(resp.get("not_found_ids") or [])
+                skipped_busy_ids.extend(resp.get("skipped_busy_ids") or [])
+                failed_ids.extend(resp.get("failed_ids") or [])
+                if code != 0 and resp.get("error"):
+                    last_err = str(resp.get("error"))
+                done_chunk = list(resp.get("deleted_ids") or []) + list(resp.get("not_found_ids") or [])
+                if done_chunk and _remove_convs_from_pool_locked(pool, done_chunk):
+                    save_pool(pool)
+
+    ok_all = len(failed_ids) == 0
+    result = {
+        "ok": ok_all,
+        "transport": transport_used,
+        "dry_run": False,
+        "target_date": plan["target_date"],
+        "active_user_alias": active_alias,
+        "keep_slots": plan["keep_slots"],
+        "kept_pool_ids": plan["kept_pool_ids"],
+        "protected_busy_ids": plan["protected_busy_ids"],
+        "candidate_ids": candidates,
+        "deleted_ids": deleted_ids,
+        "not_found_ids": not_found_ids,
+        "skipped_busy_ids": skipped_busy_ids,
+        "failed_ids": failed_ids,
+        "deleted_count": len(deleted_ids),
+        "error": last_err or None,
+        "message": (
+            f"批量清理完成（日期={plan['target_date']}）：已删除 {len(deleted_ids)} 条，"
+            f"侧栏已不存在 {len(not_found_ids)} 条，跳过运行中 {len(skipped_busy_ids)} 条，"
+            f"保留复用池 {len(plan['kept_pool_ids'])} 条，失败 {len(failed_ids)} 条"
+        ),
+    }
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(result["message"])
+    return 0 if ok_all else 14
 
 def cmd_prepare_pool(args) -> int:
     if not args.dir:
@@ -4295,7 +4820,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "set-model"],
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "delete-conv", "cleanup-convs", "read-model", "set-model"],
         help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model / set-model",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
@@ -4318,6 +4843,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wait-sec", type=float, default=120.0, help="配合 connect-folder --guided 使用，等待手动绑定的超时秒数（默认 120）")
     p.add_argument("--exact", action="store_true", help="配合 connect-folder --guided 使用，强制仅绑定精确项目目录而不自动推荐父级工作区")
     p.add_argument("--all", action="store_true", help="配合 status 使用，显示全部历史任务记录")
+    p.add_argument("--today", action="store_true", help="配合 cleanup-convs 使用，仅清理当天（默认行为）的未复用/溢出自动化会话")
+    p.add_argument("--date", help="配合 cleanup-convs 使用，指定清理日期（YYYY-MM-DD）")
+    p.add_argument("--all-tracked", action="store_true", help="配合 cleanup-convs 使用，清理全部已追踪历史自动化会话（不限当天）")
+    p.add_argument("--keep", type=int, default=4, help="配合 cleanup-convs 使用，保留最健康的复用池槽位数（默认 4；传 0 删除全部空闲会话）")
+    p.add_argument("--dry-run", action="store_true", help="配合 cleanup-convs 使用，仅预览待删清单不执行删除")
+    p.add_argument("--authuser", default=None, help="配合 cleanup-convs / delete-conv 使用，指定 Web HTTP GzXR5e 删除对应的 Google 账号编号（默认 0）")
+    p.add_argument("--ax-only", action="store_true", help="配合 cleanup-convs 使用，跳过 Web HTTP GzXR5e 强制走本地 AX 单趟删除")
     p.add_argument("--json", action="store_true", help="配合 resolve-mount / connect-folder / pool-free / conv-health / rename-conv / read-model 使用，输出原始 JSON")
     return p
 
@@ -4353,6 +4885,10 @@ def main() -> int:
         return cmd_dismiss_backup_prompt(args)
     if args.command == "conv-health":
         return cmd_conv_health(args)
+    if args.command == "delete-conv":
+        return cmd_delete_conv(args)
+    if args.command == "cleanup-convs":
+        return cmd_cleanup_convs(args)
     if args.command == "rename-conv":
         title = (args.title or args.conv_title or "").strip()[:MAX_CONV_TITLE_CHARS]
         if not args.conv_id or not title:

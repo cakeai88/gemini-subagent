@@ -262,6 +262,46 @@ class DesktopChannelAdapter:
             },
         }
 
+    def cleanup_conversations(
+        self,
+        *,
+        target_date: str | None = None,
+        all_tracked: bool = False,
+        project_dir: str | None = None,
+        keep_slots: int = 4,
+        dry_run: bool = False,
+        authuser: str | None = None,
+        ax_only: bool = False,
+    ) -> dict[str, Any]:
+        """批量删除当天或指定日期的未复用/溢出自动化会话（优先纯 Web HTTP GzXR5e 秒级并发删，回落单趟 AX）。"""
+        if ax_only:
+            self._ensure_macos()
+        import types
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        ns = types.SimpleNamespace(
+            date=target_date,
+            today=not all_tracked and not target_date,
+            all_tracked=all_tracked,
+            dir=project_dir,
+            keep=keep_slots,
+            dry_run=dry_run,
+            authuser=authuser,
+            ax_only=ax_only,
+            json=True,
+        )
+        with redirect_stdout(buf):
+            rc = runner.cmd_cleanup_convs(ns)
+        raw = buf.getvalue().strip()
+        try:
+            payload = __import__("json").loads(raw) if raw else {}
+        except Exception:
+            payload = {"ok": rc == 0, "raw_output": raw}
+        payload.setdefault("ok", rc == 0)
+        return payload
+
     def health_probe(self, *, deep: bool = False) -> ChannelHealth:
         if self.platform != "darwin":
             return ChannelHealth(

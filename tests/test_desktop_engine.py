@@ -1463,3 +1463,219 @@ def test_zero_focus_steal_pool_defaults_and_no_silent_folder_menu(
     # 第 2 次连续未命中后才淘汰 c_proven_2
     assert runner._apply_stale_preferred_pruning(prune_pool, ["c_proven_2"], excl_set) is True
     assert "c_proven_2" not in prune_pool["conversations"]
+
+
+def test_bulk_cleanup_selection_overflow_queue_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """验收批量删除与防内存膨胀：溢出槽位自动入队 _pending_delete_ids，cleanup-convs 仅删当天未复用/溢出自动化会话，严格保护运行中任务与保留池。"""
+    import types
+
+    state_dir = tmp_path / "state"
+    tasks_dir = state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    mount_dir = tmp_path / "proj"
+    mount_dir.mkdir()
+    now_ts = 1_797_240_000.0  # 2026-12-14 local time
+    today = __import__("datetime").datetime.fromtimestamp(now_ts).date().isoformat()
+    yesterday = (
+        __import__("datetime").datetime.fromtimestamp(now_ts).date()
+        - __import__("datetime").timedelta(days=1)
+    ).isoformat()
+
+    monkeypatch.setattr(runner, "STATE_DIR", state_dir)
+    monkeypatch.setattr(runner, "TASKS_DIR", tasks_dir)
+    monkeypatch.setattr(runner, "POOL_FILE", state_dir / "conv_pool.json")
+    monkeypatch.setattr(runner, "LOCK_FILE", state_dir / "dispatch.lock")
+    monkeypatch.setattr(runner, "LOCK_QUEUE_DIR", state_dir / "lock_queue")
+
+    # 1. prune_idle_pool_entries 裁剪溢出槽位时必须记入 _pending_delete_ids（不再静默遗弃成僵尸会话）
+    pool_over: dict[str, Any] = {"conversations": {}}
+    for idx in range(5):
+        pool_over["conversations"][f"c_ov_{idx}"] = {
+            "mount_dir": str(mount_dir),
+            "user_alias": "user1",
+            "status": "idle",
+            "busy_pid": 0,
+            "turns": idx,
+            "last_used_ts": now_ts - idx * 60.0,
+            "last_done": True,
+            "last_outcome": "done",
+        }
+    evicted_cnt = runner.prune_idle_pool_entries(pool_over, max_idle_per_mount=2)
+    assert evicted_cnt == 3
+    assert len(pool_over["_pending_delete_ids"]) == 3
+
+    # 2. select_cleanup_conv_ids：保留 keep=2 健康低轮数池槽位 + 保护活跃 busy；删除当天孤儿/溢出/异常会话，不误删前一天或其他账号
+    monkeypatch.setattr(runner, "pid_alive", lambda pid: pid == 88888)
+    pool_clean: dict[str, Any] = {
+        "_pending_delete_ids": ["c_overflow_1"],
+        "conversations": {
+            "c_busy": {
+                "mount_dir": str(mount_dir),
+                "user_alias": "user1",
+                "status": "busy",
+                "busy_pid": 88888,
+                "turns": 1,
+                "last_used_ts": now_ts,
+                "last_done": False,
+                "last_outcome": "running",
+            },
+            "c_keep_1": {
+                "mount_dir": str(mount_dir),
+                "user_alias": "user1",
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 1,
+                "last_used_ts": now_ts - 10.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+            "c_keep_2": {
+                "mount_dir": str(mount_dir),
+                "user_alias": "user1",
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 2,
+                "last_used_ts": now_ts - 20.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+            "c_extra_pool": {
+                "mount_dir": str(mount_dir),
+                "user_alias": "user1",
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 5,
+                "last_used_ts": now_ts - 30.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+            "c_other_acct": {
+                "mount_dir": str(mount_dir),
+                "user_alias": "user2",
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 1,
+                "last_used_ts": now_ts - 5.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+        },
+    }
+    task_records = [
+        {"conv_id": "c_orphan_today", "started_at": f"{today}T10:00:00", "mount_dir": str(mount_dir), "user_alias": "user1"},
+        {"conv_id": "c_yesterday", "started_at": f"{yesterday}T10:00:00", "mount_dir": str(mount_dir), "user_alias": "user1"},
+        {"conv_id": "c_busy", "started_at": f"{today}T11:00:00", "mount_dir": str(mount_dir), "user_alias": "user1"},
+    ]
+    plan = runner.select_cleanup_conv_ids(
+        pool_clean,
+        task_records,
+        target_date=today,
+        mount_dir=str(mount_dir),
+        user_alias="user1",
+        keep_slots=2,
+        now_ts=now_ts,
+    )
+    assert plan["kept_pool_ids"] == ["c_keep_1", "c_keep_2"]
+    assert plan["protected_busy_ids"] == ["c_busy"]
+    assert set(plan["candidate_ids"]) == {"c_overflow_1", "c_orphan_today", "c_extra_pool"}
+    assert "c_busy" not in plan["candidate_ids"]
+    assert "c_yesterday" not in plan["candidate_ids"]
+    assert "c_other_acct" not in plan["candidate_ids"]
+
+    # 3. cmd_cleanup_convs 优先走纯 HTTP GzXR5e（秒级删除）并清理池与 _pending_delete_ids
+    (state_dir / "conv_pool.json").write_text(json.dumps(pool_clean, ensure_ascii=False), encoding="utf-8")
+    (tasks_dir / "t1.json").write_text(json.dumps(task_records[0], ensure_ascii=False), encoding="utf-8")
+    seen_helper_calls: list[list[str]] = []
+
+    def fake_helper(argv: list[str], **_kw: Any) -> tuple[int, dict[str, Any]]:
+        seen_helper_calls.append(list(argv))
+        if argv[0] == "resolve-mount":
+            return 0, {"ok": True, "active_user_alias": "user1"}
+        if argv[0] == "delete-convs":
+            cids = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--conv-id"]
+            return 0, {"ok": True, "deleted_ids": cids, "not_found_ids": [], "skipped_busy_ids": [], "failed_ids": [], "deleted_count": len(cids)}
+        return 0, {"ok": True}
+
+    monkeypatch.setattr(runner, "run_helper_json", fake_helper)
+    monkeypatch.setattr(
+        runner,
+        "_http_batch_delete_convs",
+        lambda cids, **_kw: {
+            "ok": True,
+            "transport": "http_gzxr5e",
+            "deleted_ids": list(cids),
+            "not_found_ids": [],
+            "skipped_busy_ids": [],
+            "failed_ids": [],
+            "deleted_count": len(cids),
+        },
+    )
+    rc = runner.cmd_cleanup_convs(
+        types.SimpleNamespace(
+            date=today,
+            today=True,
+            all_tracked=False,
+            dir=str(mount_dir),
+            keep=2,
+            dry_run=False,
+            json=True,
+        )
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["transport"] == "http_gzxr5e"
+    assert out["deleted_count"] == 3
+    assert set(out["deleted_ids"]) == {"c_overflow_1", "c_orphan_today", "c_extra_pool"}
+    # 纯 HTTP 成功时绝不触发慢速 AX delete-convs
+    assert not any(call[0] == "delete-convs" for call in seen_helper_calls)
+    after_pool = runner.load_pool()
+    assert "c_extra_pool" not in after_pool["conversations"]
+    assert after_pool.get("_pending_delete_ids", []) == []
+    assert "c_keep_1" in after_pool["conversations"]
+    assert "c_busy" in after_pool["conversations"]
+
+    # 4. batch_delete_conversations_http 纯 HTTP 并发 RPC (GzXR5e) 单元测试 + 跨账号误删保护
+    from gemini_subagent.cloud.batch_delete import batch_delete_conversations_http, normalize_conv_id
+
+    assert normalize_conv_id("sidebar.conversation.c_abc123") == "c_abc123"
+    seen_urls: list[str] = []
+
+    def fake_opener(req: Any, _timeout: float) -> tuple[int, str]:
+        seen_urls.append(req.full_url)
+        if req.get_method() == "GET":
+            return 200, '{"SNlM0e":"tok_test_1","cfb2h":"bl_test","FdrFJe":"fs_1","oPEP7c":"user@example.com"}'
+        return 200, ')]}\'\n[["wrb.fr","GzXR5e","[]",null,null,null,"generic"]]'
+
+    res_http = batch_delete_conversations_http(
+        ["sidebar.conversation.c_1", "c_2"],
+        cookie_header="__Secure-1PSID=test_c1",
+        authuser="0",
+        expected_email="user@example.com",
+        opener=fake_opener,
+    )
+    assert res_http["ok"] is True
+    assert res_http["transport"] == "http_gzxr5e"
+    assert res_http["deleted_count"] == 2
+    assert any("rpcids=GzXR5e" in u for u in seen_urls)
+
+    # expected_email 不匹配时必须 fail-closed 拒绝误删
+    res_mismatch = batch_delete_conversations_http(
+        ["c_1"],
+        cookie_header="__Secure-1PSID=test_c1",
+        authuser="0",
+        expected_email="other@example.com",
+        opener=fake_opener,
+    )
+    assert res_mismatch["ok"] is False
+    assert res_mismatch["error"] == "account_mismatch"
+
+    # 5. ax_helper.swift 源码防回归：批量删除子命令与运行中保护均已就位
+    swift_src = (Path(__file__).resolve().parents[1] / "native/macos/ax_helper.swift").read_text(encoding="utf-8")
+    assert 'if cmd == "delete-conv" || cmd == "delete-convs"' in swift_src
+    assert "deleteSingleConversation" in swift_src
+    assert 'axString($0, "AXIdentifier") == "more_button"' in swift_src

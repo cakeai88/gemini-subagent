@@ -212,6 +212,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bind.add_argument("--json", action="store_true", dest="as_json")
 
+    # cleanup
+    p_clean = sub.add_parser(
+        "cleanup",
+        help="批量删除当天（或指定日期）未复用/溢出的 Gemini.app 自动化会话，防止侧栏与内存膨胀",
+    )
+    p_clean.add_argument("--today", action="store_true", help="仅清理当天（默认）的未复用/溢出自动化会话")
+    p_clean.add_argument("--date", default=None, help="指定清理日期（YYYY-MM-DD）")
+    p_clean.add_argument("--all-tracked", action="store_true", help="清理全部已追踪历史自动化会话")
+    p_clean.add_argument("--dir", default=None, help="可选：仅清理指定项目目录对应的会话")
+    p_clean.add_argument("--keep", type=int, default=4, help="保留最健康的复用池槽位数（默认 4；传 0 删除全部空闲会话）")
+    p_clean.add_argument("--authuser", default=None, help="指定 Web HTTP GzXR5e 批量删除使用的 Google 账号编号（默认 0）")
+    p_clean.add_argument("--ax-only", action="store_true", help="跳过 Web HTTP GzXR5e 强制走 macOS 本地 AX 删除")
+    p_clean.add_argument("--dry-run", action="store_true", help="仅预览待删清单不执行删除")
+    p_clean.add_argument("--json", dest="as_json", action="store_true", default=False, help="以 JSON 输出清理结果")
+
     # doctor
     p_doc = sub.add_parser("doctor", help="全栈双通道健康诊断")
     p_doc.add_argument("--deep", action="store_true")
@@ -730,6 +745,23 @@ def main(
             )
             _emit(res.to_dict(), args.as_json)
             return 0 if res.status == "passed" else 1
+
+        if args.command == "cleanup":
+            desk = DesktopChannelAdapter()
+            res = desk.cleanup_conversations(
+                target_date=args.date,
+                all_tracked=bool(args.all_tracked),
+                project_dir=args.dir,
+                keep_slots=int(args.keep),
+                dry_run=bool(args.dry_run),
+                authuser=getattr(args, "authuser", None),
+                ax_only=bool(getattr(args, "ax_only", False)),
+            )
+            if args.as_json:
+                _emit(res, True)
+            else:
+                print(res.get("message") or json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
 
         if args.command == "doctor":
             doc = SubagentDoctor(active_router, repo_root=args.repo)

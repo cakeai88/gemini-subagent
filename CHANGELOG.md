@@ -2,6 +2,16 @@
 
 All notable changes to `gemini-subagent` are documented in this file.
 
+## [1.2.0] - 2026-12-14
+
+### Added
+- **Sub-Second Pure-HTTP Web Batch Delete (`batchexecute` RPC `GzXR5e`) & Anti-Memory-Bloat**:
+  - Added zero-dependency pure-Python HTTP batch conversation deletion (`src/gemini_subagent/cloud/batch_delete.py`: `batch_delete_conversations_http`, `ThreadPoolExecutor` concurrent `GzXR5e`, deleting 13+ conversations in ~1.0s with zero GUI, zero browser popup, and zero focus steal; syncs immediately to `Gemini.app` and works cross-platform on macOS/Windows/Linux).
+  - Added single-sweep macOS AX fallback (`native/macos/ax_helper.swift`: `delete-conv` / `delete-convs`) with built-in running-task protection (`isSidebarItemBusyOrNeedsAttention` + `stop_button` check) when no Web cookie is present.
+  - Added `gemini-app-run cleanup-convs --today --keep 4` and unified CLI `gemini-subagent cleanup --today --keep 4` (supports `--date YYYY-MM-DD`, `--all-tracked`, `--dir`, `--keep N`, `--authuser N`, `--ax-only`, `--dry-run`, `--json`), strictly scoped to agent-tracked conversations (`tasks/*.json` + `conv_pool.json` + `_pending_delete_ids`) so personal human chats and active running tasks are never touched.
+- **Automatic Overflow Eviction Drain (`GEMINI_APP_RUN_AUTO_DELETE_EXCESS=1`)**:
+  - `prune_idle_pool_entries()` now records evicted excess slots into `_pending_delete_ids` instead of abandoning zombie conversations in `Gemini.app`, and `release_pool_lease()` automatically drains them via pure HTTP `GzXR5e` (~1s) so `Gemini.app` sidebar and RAM stay permanently bounded.
+
 ## [1.1.0] - 2026-12-14
 
 ### Added

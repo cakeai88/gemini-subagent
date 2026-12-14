@@ -119,3 +119,10 @@ __all__ = [
     "with_auth_retry",
     "write_json_atomic",
 ]
+
+from .batch_delete import (
+    batch_delete_conversations_http,
+    fetch_gemini_rpc_session,
+    normalize_conv_id,
+    read_cookie_header_from_files,
+)
