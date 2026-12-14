@@ -4309,8 +4309,10 @@ def cmd_run(args) -> int:
         f"{conv_note}，占用前台 {fg_sec:.2f}s{skip_note}{restore_note}），等待 {result_path} 出现末行 DONE（超时 {args.timeout} 分钟）..."
     )
 
-    backup_check_sec = get_backup_check_interval_sec()
+    backup_check_sec = max(10.0, get_backup_check_interval_sec())
     last_backup_check_ts = time.time()
+    backup_checks_done = 0
+    max_backup_checks = int(os.environ.get("GEMINI_APP_RUN_MAX_BACKUP_CHECKS", "3") or "3")
     continue_check_sec = get_continue_check_interval_sec()
     conv_lost_threshold_sec = get_conv_lost_threshold_sec()
     needs_attention_fail_sec = get_needs_attention_fail_sec()
@@ -4478,8 +4480,11 @@ def cmd_run(args) -> int:
                 eprint(f"  期望结果路径：{result_path}")
                 return 124
 
-            if now - last_backup_check_ts >= backup_check_sec:
+            # 备份上限卡片只会在派发初期出现；一旦 result.md 已有产出或已完成前 3 次检查即停止轮询，避免每 5s 持续刷 AX IPC 拖累系统输入法
+            result_has_output = result_path.is_file() and result_path.stat().st_size > 0
+            if (not result_has_output) and backup_checks_done < max_backup_checks and (now - last_backup_check_ts >= backup_check_sec):
                 last_backup_check_ts = now
+                backup_checks_done += 1
                 skipped_late, _ = try_dismiss_backup_prompt_nonblocking()
                 if skipped_late:
                     state["backup_skipped"] = True
