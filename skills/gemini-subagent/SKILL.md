@@ -1,23 +1,25 @@
 ---
 name: gemini-subagent
-version: 5.0.0
-description: Unified dual-channel app subagent routing and 4+4 concurrent orchestration skill for gemini-subagent (Cloud Web 4 Neon Max / Carbon reasoning + macOS Gemini.app zero-popup local execution). Ready for Antigravity, Claude Code, and Codex.
+version: 5.1.0
+description: Unified Cloud-First dual-channel subagent routing and 4+4 concurrent orchestration skill for gemini-subagent (Cloud Web 4 Neon Max + shared 2-vCPU/7.8GiB remote Linux sandbox prioritized first, with macOS Gemini.app zero-popup local execution reserved for direct local-disk repo edits and private data). Ready for Antigravity, Claude Code, and Codex.
 ---
 
-# gemini-subagent Dual-Channel Subagent Orchestration Skill (v5.0.0)
+# gemini-subagent Dual-Channel Subagent Orchestration Skill (v5.1.0)
 
-Use this skill when delegating deep reasoning, architecture/security audits, or isolated local disk edits and unit tests through `gemini-subagent` across Cloud and Desktop (`app 子代理`) channels.
+Use this skill when delegating reasoning, audits, standalone sandbox experiments, or isolated local disk edits through `gemini-subagent` across Cloud and Desktop (`app 子代理`) channels. **Always prefer Cloud (`agx` / `cloud`) first** whenever direct local filesystem access is not strictly required; reserve Desktop (`Gemini.app`) for direct in-place edits and tests against local private repositories.
 
-## 1. Dual-Channel Routing Table
+## 1. Cloud-First Dual-Channel Routing Table
 
 Select the execution channel strictly by task nature before dispatching:
 
 | Task Nature | Target Channel | Default Cap (`single_account`) | Dual-Account Cap (`dual_account`) | Primary Runtime / Model |
 | :--- | :--- | :--- | :--- | :--- |
-| Deep reasoning, architecture design, spec/PR audit, multi-doc synthesis (read-only) | `cloud` | `<= 2` (shared total `<= 3`) | `<= 4` | Gemini Web (`4 Neon Max` / `Carbon`) |
-| Local code edits, refactoring, docs/config generation, isolated unit tests (`pytest` / `vitest` / `cargo test`) | `desktop` (`app 子代理`) | `<= 2` (shared total `<= 3`) | `<= 4` | macOS `Gemini.app` (Seatbelt sandbox) |
+| Deep reasoning, architecture/PR/security audit, standalone scripts, math/algorithm prototyping, public-repo `git clone` experiments | **`cloud` (First Choice)** | `<= 2` (shared total `<= 3`) | `<= 4` (`<= 2` heavy VM compute + `<= 2` reasoning/light) | Gemini Web (`4 Neon High/Max`, `feature_mode="remy"` remote Linux `2 vCPU / 7.8 GiB`) |
+| Direct in-place local repository edits, refactoring, private local datasets, local `.venv` unit tests (`pytest` / `vitest` / `cargo test`) | `desktop` (`app 子代理`) | `<= 2` (shared total `<= 3`) | `<= 4` | macOS `Gemini.app` (Seatbelt sandbox) |
 | Local TCP server binding, DB integration tests, `git push`, credential operations, final merge gate | `host` (self) | N/A | N/A | Do NOT delegate to `desktop`; execute on host |
 
+> **Shared Cloud-VM Scheduling Rule (Measured)**: Concurrent `cloud` (`remy`) tasks under the same Google account share ONE `2 vCPU / 7.8 GiB` remote Linux VM and shared `/tmp` filesystem. Normal mixed/light tasks run safely at 4-way concurrency (`cpu_ratio ~ 0.98..1.00`, zero throttling) because 85% to 95% of wall time is LLM thinking. When dispatching sustained heavy compute (compiles, large test suites, heavy simulations), cap simultaneous heavy Cloud-VM jobs to **`<= 2`** (leaving the remaining 2 slots for pure reasoning/audits) and instruct every file-writing Cloud task to isolate inside `mktemp -d /tmp/subagent_slot_XXXXXX` so concurrent slots never overwrite each other's files.
+>
 > **Account Safety Default (Fail-Closed)**: Assume Web and Desktop share the **same Google account** unless explicitly verified otherwise. Keep combined in-flight concurrency `<= 3` (`single_account`, stagger `1.5s / 3.0s`) to stay safely below Google rate-limit/risk-control thresholds. Unlock `4+4` ONLY via `--account-topology dual_account` with distinct account hashes. Any `429`/`8`/`1030`/`1037`/`1087`/`RESOURCE_EXHAUSTED` signal immediately throttles concurrency to `1`.
 
 ## 2. Mandatory Safety Redlines (Abort Immediately on Violation)
