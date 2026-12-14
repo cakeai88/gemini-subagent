@@ -1,0 +1,49 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Internal planning and task artifacts
+.blueprints/
+.gemini-task/
+
+# Python caches and build outputs
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Backup and temporary files
+*.bak
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Credentials, cookies, session state, and local databases (NEVER COMMIT)
+cookie.txt
+*.cookie
+session_state.json
+session.env
+.subagent-session*
+.env
+.env.*
+*.pem
+*.key
+*.db
+*.sqlite
+*.sqlite3
+
+# Compiled native macOS helper binary
+native/macos/gemini-ax-helper
+
+# Local benchmark output artifacts
+benchmarks/results.json

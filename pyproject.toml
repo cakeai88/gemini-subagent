@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemini-subagent"
+version = "1.0.0"
+description = "Unified dual-channel engine fusing Gemini Web deep reasoning (Cloud) with macOS Gemini.app zero-popup local execution (Desktop)."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+  { name = "gemini-subagent contributors" },
+]
+keywords = ["gemini", "mcp", "cli", "macos", "windows", "dual-channel", "orchestration"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = []
+
+[project.optional-dependencies]
+http2 = [
+  "httpx[http2]>=0.27.0",
+  "h2>=4.1.0",
+]
+dev = [
+  "pytest>=8.0.0",
+  "pytest-asyncio>=0.23.0",
+  "ruff>=0.6.0",
+]
+
+[project.scripts]
+gemini-subagent = "gemini_subagent.router.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/cakeai88/gemini-subagent"
+Repository = "https://github.com/cakeai88/gemini-subagent"
+Issues = "https://github.com/cakeai88/gemini-subagent/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["gemini_subagent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
