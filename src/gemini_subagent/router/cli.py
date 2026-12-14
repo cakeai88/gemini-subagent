@@ -1,9 +1,11 @@
-"""gemini-subagent 统一 CLI 入口（login / doctor / mcp-serve / dispatch / fanout / pipeline）。"""
+"""gemini-subagent 统一 CLI 入口（login / doctor / mcp-serve / mcp-config / dispatch / fanout / pipeline）。"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import sys
 import uuid
 from pathlib import Path
@@ -26,6 +28,7 @@ from ..cloud.browser_detect import (
     launch_chrome_cdp,
     parse_cookies_from_text,
     read_clipboard_text,
+    wait_for_cdp_cookies,
 )
 from ..cloud.engine import CloudConfig
 from .concurrency_guard import (
@@ -89,9 +92,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="以独立配置目录在 127.0.0.1 启动 Chrome/Chromium 调试窗口（Windows Chrome v20 推荐）",
     )
     p_login.add_argument(
+        "--wait",
+        action="store_true",
+        help="配合 --launch-chrome-cdp 或 --cdp-port 自动等待登录完成并落盘 Cookie",
+    )
+    p_login.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=180.0,
+        help="等待 CDP 登录捕获的超时秒数（默认 180 秒）",
+    )
+    p_login.add_argument(
         "--clipboard",
         action="store_true",
         help="从系统剪贴板导入 Copy as cURL (bash/cmd)、Cookie Header、JSON 或 cookies.txt",
+    )
+    p_login.add_argument(
+        "--stdin",
+        action="store_true",
+        help="从标准输入 (stdin) 导入 Copy as cURL、Cookie Header、JSON 或 cookies.txt（无头 Linux 推荐）",
     )
     p_login.add_argument("--file", default=None, help="从指定文件导入 cURL / Cookie / JSON / cookies.txt")
     p_login.add_argument("--detect-only", action="store_true", help="仅探测本机浏览器生态并输出登录建议")
@@ -103,6 +122,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--transport", choices=["stdio", "sse"], default="stdio")
     p_mcp.add_argument("--port", type=int, default=8765)
     p_mcp.add_argument("--compat-only", choices=["none", "all"], default="all")
+
+    # mcp-config
+    p_cfg = sub.add_parser("mcp-config", help="输出可直接粘贴的 MCP 客户端 JSON 配置")
+    p_cfg.add_argument(
+        "--client",
+        choices=["claude-code", "cursor", "codex", "antigravity", "generic"],
+        default="generic",
+        help="目标 MCP 客户端（claude-code / cursor / codex / antigravity / generic）",
+    )
+    p_cfg.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以纯净合法 JSON 输出（默认即为纯 JSON）",
+    )
 
     # dispatch
     p_disp = sub.add_parser("dispatch", help="单任务智能分流执行")
@@ -156,13 +190,65 @@ def _emit(data: dict[str, Any], as_json: bool) -> None:
         print(json.dumps(data, ensure_ascii=False))
 
 
+def _resolve_mcp_command(
+    *,
+    which_fn: Any = None,
+    executable: str | None = None,
+) -> tuple[str, list[str]]:
+    """探测 gemini-subagent 可执行文件绝对路径，缺失时回落至当前 Python 模块入口。"""
+    base_args = ["mcp-serve", "--transport", "stdio", "--compat-only", "all"]
+    py_exec = os.path.abspath(executable or sys.executable)
+    exe_name = "gemini-subagent.exe" if sys.platform == "win32" else "gemini-subagent"
+    sibling = Path(py_exec).parent / exe_name
+    if sibling.is_file() and (sys.platform == "win32" or os.access(sibling, os.X_OK)):
+        return str(sibling), base_args
+    finder = which_fn or shutil.which
+    found = finder("gemini-subagent")
+    if found:
+        return os.path.abspath(found), base_args
+    return py_exec, ["-m", "gemini_subagent.router.cli", *base_args]
+
+
+def build_mcp_config(
+    client: str = "generic",
+    *,
+    which_fn: Any = None,
+    executable: str | None = None,
+) -> dict[str, Any]:
+    """生成可直接粘贴至主流 MCP 客户端的纯净配置字典。"""
+    del client
+    command, args = _resolve_mcp_command(which_fn=which_fn, executable=executable)
+    return {
+        "mcpServers": {
+            "gemini-subagent": {
+                "command": command,
+                "args": args,
+                "env": {
+                    "SUBAGENT_ACCOUNT_TOPOLOGY": "single_account",
+                    "PYTHONUNBUFFERED": "1",
+                },
+            }
+        }
+    }
+
+
 def _run_login(
     args: argparse.Namespace,
     *,
     browser_env: BrowserEnvironment | None = None,
     clipboard_reader: Any = None,
+    stdin_reader: Any = None,
+    cdp_launcher: Any = None,
+    cdp_waiter: Any = None,
 ) -> int:
-    benv = browser_env or detect_browser_environment(probe_cdp=not args.detect_only)
+    should_probe_cdp = not (
+        args.detect_only
+        or args.clipboard
+        or args.file
+        or getattr(args, "stdin", False)
+        or args.launch_chrome_cdp
+    )
+    benv = browser_env or detect_browser_environment(probe_cdp=should_probe_cdp)
 
     if args.detect_only:
         payload = {
@@ -185,23 +271,71 @@ def _run_login(
 
     if args.launch_chrome_cdp:
         port = int(args.cdp_port or 9222)
-        res = launch_chrome_cdp(browser=args.browser, port=port, browser_env=benv)
-        if args.as_json:
-            _emit(res, True)
-        else:
-            if res.get("ok"):
-                print(f"[gemini-subagent] 已启动 {res['display_name']} 调试窗口 ({res['cdp_url']})")
-                print(f"  -> {res['next_step']}")
+        launcher = cdp_launcher or launch_chrome_cdp
+        res = launcher(browser=args.browser, port=port, browser_env=benv)
+        if not res.get("ok"):
+            if args.as_json:
+                _emit(res, True)
             else:
                 print(f"[gemini-subagent][WARN] {res.get('message')}", file=sys.stderr)
                 for line in res.get("guidance") or []:
                     print(f"  - {line}", file=sys.stderr)
-        return 0 if res.get("ok") else 1
+            return 1
+
+        if getattr(args, "wait", False):
+            actual_port = int(res.get("port") or port)
+            wait_timeout = float(getattr(args, "wait_timeout", 180.0))
+            if not args.as_json and not args.quiet:
+                print(
+                    f"[gemini-subagent] 已启动 {res['display_name']} 调试窗口 ({res['cdp_url']})，"
+                    f"正在等待完成 Gemini 登录（超时 {int(wait_timeout)} 秒）...",
+                    file=sys.stderr,
+                )
+            waiter = cdp_waiter or wait_for_cdp_cookies
+            cookies = waiter(actual_port, timeout_s=wait_timeout)
+            if not cookies:
+                err_payload = {
+                    "ok": False,
+                    "error_code": "ERR_CDP_WAIT_TIMEOUT",
+                    "error_message": f"等待端口 {actual_port} 登录超时（{int(wait_timeout)} 秒内未捕获有效 __Secure-1PSID Cookie）。",
+                    "port": actual_port,
+                    "cdp_url": res.get("cdp_url", f"http://127.0.0.1:{actual_port}"),
+                    "next_step": res.get("next_step", ""),
+                }
+                if args.as_json:
+                    _emit(err_payload, True)
+                else:
+                    print(f"[gemini-subagent][WARN] {err_payload['error_message']}", file=sys.stderr)
+                return 1
+            adapter = CloudChannelAdapter()
+            bundle = adapter.save_cookie_bundle(cookies, source=f"cdp:{actual_port}")
+            out = {
+                "ok": True,
+                "source": bundle.source,
+                "cookie_keys": len(bundle.cookies),
+                "cookie_fingerprint": bundle.diagnostics.get("cookie_fingerprint", ""),
+                "browser": res.get("browser", ""),
+                "display_name": res.get("display_name", ""),
+                "port": actual_port,
+                "cdp_url": res.get("cdp_url", f"http://127.0.0.1:{actual_port}"),
+                "waited": True,
+                "platform": benv.platform,
+            }
+            if not args.quiet or args.as_json:
+                _emit(out, args.as_json)
+            return 0
+
+        if args.as_json:
+            _emit(res, True)
+        else:
+            print(f"[gemini-subagent] 已启动 {res['display_name']} 调试窗口 ({res['cdp_url']})")
+            print(f"  -> {res['next_step']}")
+        return 0
 
     adapter = CloudChannelAdapter()
 
-    # 1. 剪贴板或文件手工导入（Safari / Firefox / Windows Chrome v20 通用）
-    if args.clipboard or args.file:
+    # 1. 剪贴板、标准输入或文件手工导入（Safari / Firefox / 无头 Linux / Windows Chrome v20 通用）
+    if args.clipboard or args.file or getattr(args, "stdin", False):
         if args.file:
             p = Path(args.file).expanduser()
             if not p.is_file():
@@ -216,6 +350,10 @@ def _run_login(
                 return 1
             raw_text = p.read_text(encoding="utf-8", errors="replace")
             src = f"file:{p.name}"
+        elif getattr(args, "stdin", False):
+            reader = stdin_reader or sys.stdin.read
+            raw_text = reader()
+            src = "stdin"
         else:
             reader = clipboard_reader or read_clipboard_text
             raw_text = reader()
@@ -239,6 +377,39 @@ def _run_login(
             "ok": True,
             "source": bundle.source,
             "cookie_keys": len(bundle.cookies),
+            "cookie_fingerprint": bundle.diagnostics.get("cookie_fingerprint", ""),
+            "platform": benv.platform,
+        }
+        if not args.quiet or args.as_json:
+            _emit(out, args.as_json)
+        return 0
+
+    # 1b. 指定 --cdp-port 搭配 --wait 时轮询等待有效 Cookie
+    if getattr(args, "wait", False) and args.cdp_port:
+        actual_port = int(args.cdp_port)
+        wait_timeout = float(getattr(args, "wait_timeout", 180.0))
+        waiter = cdp_waiter or wait_for_cdp_cookies
+        cookies = waiter(actual_port, timeout_s=wait_timeout)
+        if not cookies:
+            err_payload = {
+                "ok": False,
+                "error_code": "ERR_CDP_WAIT_TIMEOUT",
+                "error_message": f"等待端口 {actual_port} 登录超时（{int(wait_timeout)} 秒内未捕获有效 __Secure-1PSID Cookie）。",
+                "port": actual_port,
+            }
+            if args.as_json:
+                _emit(err_payload, True)
+            else:
+                print(f"[gemini-subagent][WARN] {err_payload['error_message']}", file=sys.stderr)
+            return 1
+        bundle = adapter.save_cookie_bundle(cookies, source=f"cdp:{actual_port}")
+        out = {
+            "ok": True,
+            "source": bundle.source,
+            "cookie_keys": len(bundle.cookies),
+            "cookie_fingerprint": bundle.diagnostics.get("cookie_fingerprint", ""),
+            "port": actual_port,
+            "waited": True,
             "platform": benv.platform,
         }
         if not args.quiet or args.as_json:
@@ -331,6 +502,11 @@ def main(
 
     if args.command == "login":
         return _run_login(args)
+
+    if args.command == "mcp-config":
+        cfg = build_mcp_config(client=args.client)
+        _emit(cfg, True)
+        return 0
 
     active_router = router or SubagentRouter()
 

@@ -23,6 +23,7 @@ import contextlib
 import datetime
 import itertools
 import json
+import math
 import os
 import platform
 import re
@@ -161,6 +162,8 @@ STOP_HELPER_TIMEOUT_SEC = 6
 EXTEND_ACTIVE_WINDOW_SEC = 600.0
 # 依据: 2026-12-11 任务书定每件跑完后对话留给原主人 2 小时(7200 秒)，期间仅 followup 可用，到期回池复用
 RESERVE_SECONDS = 2 * 60 * 60
+# 依据: 超过 24 小时(86400 秒)的未来 reserved_until 视为脏时钟异常，由分类器惰性归零
+MAX_RESERVE_AHEAD_SECONDS = 86400.0
 # 依据: 2026-12-11 任务书定侧栏标题总长不超过 28 字，避免被侧栏截断
 MAX_CONV_TITLE_CHARS = 28
 # 依据: 侧栏改名仅做菜单定位与输入确认，10 秒超时足够且失败不拖慢派发
@@ -1157,9 +1160,18 @@ def create_task_dir(project_dir: Path) -> tuple[str, Path]:
             idx += 1
 
 
-def build_prompt(project_dir: Path, mount_dir: str, task_id: str, task_title: str = "") -> str:
-    """根据实际挂载根目录生成给 Gemini 的开场词（首行带任务主题，由 Gemini 原生自动命名，绝不弹窗或抢占鼠标）。
+def build_prompt(
+    project_dir: Path,
+    mount_dir: str,
+    task_id: str,
+    task_title: str = "",
+    is_reused_slot: bool = False,
+) -> str:
+    """根据实际挂载根目录生成给 Gemini 的开场词（绝不弹窗或抢占鼠标）。
 
+    - 新建对话（is_reused_slot=False）：首行带「任务主题：<标题>」，由 Gemini 原生自动命名；
+    - 复用槽位（is_reused_slot=True）：首行带「[TASK <task_id> | <标题>]」（无标题时为「[TASK <task_id>]」），
+      标清同一复用会话内各次任务边界；
     - 若挂载根目录就是 project_dir，保持原有短格式开头，并补充挂载路径与分批落盘指令；
     - 若挂载的是已预连父目录（如 ~/work 或 ~/Projects），用相对路径精确指向子目录的 .gemini-task，
       同时明确限定工作目录，避免误改父目录内其他项目。
@@ -1167,7 +1179,10 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str, task_title: st
     proj_canon = os.path.realpath(str(project_dir))
     mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
     clean_title = " ".join(str(task_title or "").split()).strip()[:MAX_CONV_TITLE_CHARS]
-    title_prefix = f"任务主题：{clean_title}\n" if clean_title else ""
+    if is_reused_slot:
+        title_prefix = f"[TASK {task_id} | {clean_title}]\n" if clean_title else f"[TASK {task_id}]\n"
+    else:
+        title_prefix = f"任务主题：{clean_title}\n" if clean_title else ""
     if mount_canon == proj_canon:
         return (
             f"{title_prefix}"
@@ -1474,6 +1489,7 @@ def extract_conv_title_from_brief(brief_path: Path, fallback_stem: str = "") -> 
             s = re.sub(r"^(?:【[^】]{1,24}】|\[[^\]]{1,24}\])\s*", "", s)
             s = s.replace("`", "").strip()
             s = " ".join(s.split())
+            s = re.sub(r"\s*[（(]\s*Slot[\s_-]*\d+(?:\s*/\s*\d+)?\s*[）)]\s*$", "", s, flags=re.IGNORECASE).strip()
             if len(s) >= 2:
                 candidate = s
                 break
@@ -1591,44 +1607,135 @@ def _latest_task_unfinished_conv_ids() -> set[str]:
     }
 
 
+def classify_pool_slots(
+    pool: dict,
+    mount_dir: str,
+    now_ts: float | None = None,
+    unfinished_convs: set[str] | None = None,
+) -> dict:
+    """统一槽位分类器与惰性租约清理（Lazy Lease GC）。
+
+    将属于目标 mount_dir 的会话槽位严格划分为 4 个正交集合：
+    - usable_idle_ids: 可立即派发的健康空闲槽位（按 (turns, last_used_ts) 升序）
+    - busy_ids: status == "busy" 且 pid_alive(busy_pid) 的槽位
+    - reserved_ids: status == "idle" 且仍在有效保留期 (now_ts < reserved_until <= now_ts + 86400) 内的槽位
+    - unhealthy_idle_ids: 因 last_done is False、last_outcome 非空且非 "done" 或在 unfinished_convs 中被排除的槽位
+    """
+    mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
+    now = float(time.time() if now_ts is None else now_ts)
+    unfinished = _latest_task_unfinished_conv_ids() if unfinished_convs is None else set(unfinished_convs)
+
+    usable_candidates: list[tuple[int, float, str]] = []
+    busy_ids: list[str] = []
+    reserved_ids: list[str] = []
+    unhealthy_idle_ids: list[str] = []
+    excluded: set[str] = set()
+    reasons: dict[str, int] = {}
+    mutated = False
+
+    convs = pool.get("conversations", {})
+    if not isinstance(convs, dict):
+        convs = {}
+
+    for cid, entry in convs.items():
+        if not isinstance(entry, dict):
+            continue
+        emount_raw = entry.get("mount_dir") or ""
+        emount = os.path.realpath(str(emount_raw)) if emount_raw else ""
+        same_mount = bool(mount_canon and emount == mount_canon)
+        other_mount = bool(emount and mount_canon and emount != mount_canon)
+
+        status = str(entry.get("status") or "idle")
+        try:
+            bpid = int(entry.get("busy_pid") or 0)
+        except (ValueError, TypeError):
+            bpid = 0
+
+        if status == "busy" and pid_alive(bpid):
+            excluded.add(cid)
+            if same_mount:
+                busy_ids.append(cid)
+                reasons["busy_active"] = reasons.get("busy_active", 0) + 1
+            continue
+
+        raw_reserved = entry.get("reserved_until")
+        reserved_until = 0.0
+        if raw_reserved is not None:
+            try:
+                reserved_until = float(raw_reserved)
+            except (ValueError, TypeError):
+                reserved_until = 0.0
+                if status == "idle":
+                    entry["reserved_until"] = 0.0
+                    mutated = True
+            else:
+                if not math.isfinite(reserved_until):
+                    reserved_until = 0.0
+                    if status == "idle":
+                        entry["reserved_until"] = 0.0
+                        mutated = True
+                elif status == "idle" and reserved_until != 0.0 and (
+                    reserved_until <= now or reserved_until > now + MAX_RESERVE_AHEAD_SECONDS
+                ):
+                    entry["reserved_until"] = 0.0
+                    reserved_until = 0.0
+                    mutated = True
+
+        if now < reserved_until <= now + MAX_RESERVE_AHEAD_SECONDS:
+            excluded.add(cid)
+            if same_mount:
+                reserved_ids.append(cid)
+                reasons["reserved_active"] = reasons.get("reserved_active", 0) + 1
+            continue
+
+        last_done = entry.get("last_done")
+        last_outcome = str(entry.get("last_outcome") or "")
+        if last_done is False or (last_outcome not in ("", "done")) or (cid in unfinished):
+            excluded.add(cid)
+            if same_mount:
+                unhealthy_idle_ids.append(cid)
+                reasons["unhealthy_last_outcome"] = reasons.get("unhealthy_last_outcome", 0) + 1
+            continue
+
+        if same_mount:
+            try:
+                turns = int(entry.get("turns") or 0)
+            except (ValueError, TypeError):
+                turns = 0
+            try:
+                last_used_ts = float(entry.get("last_used_ts") or 0.0)
+            except (ValueError, TypeError):
+                last_used_ts = 0.0
+            usable_candidates.append((turns, last_used_ts, cid))
+        elif other_mount:
+            excluded.add(cid)
+
+    usable_candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    usable_idle_ids = [x[2] for x in usable_candidates]
+    busy_ids.sort()
+    reserved_ids.sort()
+    unhealthy_idle_ids.sort()
+    excluded_reasons = {k: v for k, v in reasons.items() if v > 0}
+
+    return {
+        "mount_dir": mount_canon,
+        "usable_idle_ids": usable_idle_ids,
+        "busy_ids": busy_ids,
+        "reserved_ids": reserved_ids,
+        "unhealthy_idle_ids": unhealthy_idle_ids,
+        "excluded_ids": sorted(excluded),
+        "excluded_reasons": excluded_reasons,
+        "mutated": mutated,
+    }
+
+
 def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], list[str]]:
     """返回 (preferred_idle_conv_ids, excluded_conv_ids)。
     - preferred: 属于 mount_dir、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
     - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir 的会话。
     """
-    mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
-    unfinished_convs = _latest_task_unfinished_conv_ids()
-    now = time.time()
-    preferred = []
-    excluded = []
-    convs = pool.get("conversations", {})
-    for cid, entry in convs.items():
-        if not isinstance(entry, dict):
-            continue
-        emount = os.path.realpath(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
-        status = entry.get("status", "idle")
-        bpid = int(entry.get("busy_pid") or 0)
-        if status == "busy" and pid_alive(bpid):
-            excluded.append(cid)
-            continue
-        try:
-            reserved_until = float(entry.get("reserved_until") or 0.0)
-        except (ValueError, TypeError):
-            reserved_until = 0.0
-        if reserved_until > now:
-            excluded.append(cid)
-            continue
-        last_done = entry.get("last_done")
-        last_outcome = str(entry.get("last_outcome") or "")
-        if last_done is False or (last_outcome and last_outcome != "done") or (last_done is None and cid in unfinished_convs):
-            excluded.append(cid)
-            continue
-        if mount_canon and emount == mount_canon:
-            preferred.append((int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid))
-        elif emount and mount_canon and emount != mount_canon:
-            excluded.append(cid)
-    preferred.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [x[2] for x in preferred], sorted(set(excluded))
+    classified = classify_pool_slots(pool, mount_dir)
+    return classified["usable_idle_ids"], classified["excluded_ids"]
 
 
 def filter_preferred_convs_live(
@@ -2146,20 +2253,64 @@ def cmd_setup_roots(args) -> int:
 
 def cmd_pool_status(_args) -> int:
     ensure_state_dirs()
+    now = time.time()
+    unfinished_convs = _latest_task_unfinished_conv_ids()
     with fair_lock("pool-status", LOCK_PRIORITY_HIGH):
         pool = load_pool()
-        if reap_dead_pool_leases(pool):
+        reaped = reap_dead_pool_leases(pool)
+        gc_mutated = classify_pool_slots(pool, "", now_ts=now, unfinished_convs=unfinished_convs)["mutated"]
+        if reaped or gc_mutated:
             save_pool(pool)
     convs = pool.get("conversations", {})
     if not convs:
         print("当前会话复用池为空（首次派活会自动发现已挂载父目录的空闲历史会话，或运行 prepare-pool --dir <父目录> 预建）。")
         return 0
+    seen_mounts = {
+        os.path.realpath(str(e.get("mount_dir") or ""))
+        for e in convs.values()
+        if isinstance(e, dict) and e.get("mount_dir")
+    }
+    reserved_all: set[str] = set()
+    unhealthy_all: set[str] = set()
+    for m in sorted(seen_mounts):
+        cls = classify_pool_slots(pool, m, now_ts=now, unfinished_convs=unfinished_convs)
+        reserved_all.update(cls["reserved_ids"])
+        unhealthy_all.update(cls["unhealthy_idle_ids"])
+
     print(f"会话复用池（共 {len(convs)} 个槽位）：")
     for cid, entry in sorted(convs.items()):
-        print(
-            f"  - {cid} | 挂载={entry.get('mount_dir')} | 状态={entry.get('status')} "
-            f"| PID={entry.get('busy_pid', 0)} | 轮数={entry.get('turns', 0)}"
-        )
+        if not isinstance(entry, dict):
+            continue
+        status = str(entry.get("status") or "idle")
+        parts = [
+            f"  - {cid}",
+            f"挂载={entry.get('mount_dir')}",
+            f"状态={status}",
+            f"PID={entry.get('busy_pid', 0)}",
+            f"轮数={entry.get('turns', 0)}",
+        ]
+        if status == "idle":
+            try:
+                reserved_until = float(entry.get("reserved_until") or 0.0)
+            except (ValueError, TypeError):
+                reserved_until = 0.0
+            rem_sec = reserved_until - now
+            if cid in reserved_all or (not entry.get("mount_dir") and 0.0 < rem_sec <= MAX_RESERVE_AHEAD_SECONDS):
+                parts.append(f"保留剩余={fmt_duration(max(1.0, rem_sec))}")
+            last_done = entry.get("last_done")
+            last_outcome = str(entry.get("last_outcome") or "")
+            is_unhealthy = (
+                cid in unhealthy_all
+                or last_done is False
+                or (last_outcome not in ("", "done"))
+                or (cid in unfinished_convs)
+            )
+            if is_unhealthy:
+                parts.append("待恢复(last_done=False)")
+        conv_title = str(entry.get("conv_title") or "").strip()
+        if conv_title:
+            parts.append(f"标题={conv_title}")
+        print(" | ".join(parts))
     return 0
 
 
@@ -2180,8 +2331,12 @@ def cmd_pool_free(args) -> int:
         payload = {
             "ok": False,
             "free_count": 0,
+            "usable_idle_count": 0,
             "busy_count": 0,
+            "reserved_count": 0,
+            "unhealthy_idle_count": 0,
             "total_for_mount": 0,
+            "excluded_reasons": {},
             "folder_mode": mount_mode,
             "mount_dir": "",
             "target_dir": str(target),
@@ -2194,25 +2349,23 @@ def cmd_pool_free(args) -> int:
         return 1
 
     pool = load_pool()
-    preferred, _ = pool_candidates_for_mount(pool, mount_canon)
-    convs = pool.get("conversations", {})
-    busy_count = 0
-    for entry in convs.values():
-        if not isinstance(entry, dict):
-            continue
-        emount = os.path.realpath(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
-        if emount != mount_canon:
-            continue
-        bpid = int(entry.get("busy_pid") or 0)
-        if entry.get("status") == "busy" and pid_alive(bpid):
-            busy_count += 1
+    classified = classify_pool_slots(pool, mount_canon)
+    preferred = classified["usable_idle_ids"]
     free_count = len(preferred)
-    total_for_mount = free_count + busy_count
+    busy_count = len(classified["busy_ids"])
+    reserved_count = len(classified["reserved_ids"])
+    unhealthy_idle_count = len(classified["unhealthy_idle_ids"])
+    total_for_mount = free_count + busy_count + reserved_count + unhealthy_idle_count
+    excluded_reasons = classified["excluded_reasons"]
     payload = {
         "ok": free_count > 0,
         "free_count": free_count,
+        "usable_idle_count": free_count,
         "busy_count": busy_count,
+        "reserved_count": reserved_count,
+        "unhealthy_idle_count": unhealthy_idle_count,
         "total_for_mount": total_for_mount,
+        "excluded_reasons": excluded_reasons,
         "folder_mode": mount_mode,
         "mount_dir": mount_canon,
         "target_dir": str(target),
@@ -2221,7 +2374,20 @@ def cmd_pool_free(args) -> int:
     if args.json:
         print(json.dumps(payload, ensure_ascii=False))
     else:
-        print(f"idle={free_count} busy={busy_count} total={total_for_mount} mount={mount_canon}")
+        line = (
+            f"idle={free_count} busy={busy_count} reserved={reserved_count} "
+            f"unhealthy={unhealthy_idle_count} total={total_for_mount} mount={mount_canon}"
+        )
+        if free_count == 0 and (reserved_count > 0 or unhealthy_idle_count > 0):
+            reason_parts = []
+            if reserved_count > 0:
+                reason_parts.append(f"reserved_active={reserved_count}(原主人保留期)")
+            if unhealthy_idle_count > 0:
+                reason_parts.append(f"unhealthy_last_outcome={unhealthy_idle_count}(上次未完成/不健康)")
+            if busy_count > 0:
+                reason_parts.append(f"busy_active={busy_count}(运行中)")
+            line += f" | 不可复用原因: {', '.join(reason_parts)}"
+        print(line)
     return 0 if free_count > 0 else 1
 
 
@@ -2622,7 +2788,11 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                classified_read = classify_pool_slots(pool, mount_dir or str(project_dir))
+                if classified_read["mutated"]:
+                    save_pool(pool)
+                pref_candidates = classified_read["usable_idle_ids"]
+                excl_candidates = classified_read["excluded_ids"]
                 if force_new_conv:
                     pref_candidates = []
                     excl_candidates = sorted(set(excl_candidates) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
@@ -2684,7 +2854,11 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                preferred_convs, excluded_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                classified_dispatch = classify_pool_slots(pool, mount_dir or str(project_dir))
+                if classified_dispatch["mutated"]:
+                    save_pool(pool)
+                preferred_convs = classified_dispatch["usable_idle_ids"]
+                excluded_convs = classified_dispatch["excluded_ids"]
                 if force_new_conv:
                     preferred_convs = []
                     excluded_convs = sorted(set(excluded_convs) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
@@ -2698,7 +2872,16 @@ def cmd_run(args) -> int:
                     code = 13
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                 else:
-                    helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait", "--model", target_model]
+                    will_reuse_slot = (not force_new_conv) and bool(preferred_convs)
+                    dispatch_prompt = build_prompt(
+                        project_dir,
+                        mount_dir,
+                        task_id,
+                        task_title=conv_title,
+                        is_reused_slot=will_reuse_slot,
+                    )
+                    state["prompt"] = dispatch_prompt
+                    helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", dispatch_prompt, "--skip-post-wait", "--model", target_model]
                     if mount_dir:
                         helper_args += ["--mount-dir", mount_dir]
                     for cid in preferred_convs:

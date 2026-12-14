@@ -11,14 +11,17 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import plistlib
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import time
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -830,6 +833,105 @@ def parse_cookies_from_text(raw: str) -> dict[str, str]:
     return _parse_cookie_pairs(text)
 
 
+def _is_tcp_port_free(port: int) -> bool:
+    """通过绑定 127.0.0.1:<port> 探测本机 TCP 端口是否空闲。"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", int(port)))
+            return True
+    except OSError:
+        return False
+
+
+def _pick_available_port(
+    preferred: int = 9222,
+    *,
+    probe_fn: Callable[[int], bool] | None = None,
+) -> int:
+    """若 preferred 端口已被占用，则自动退化为系统分配的 127.0.0.1 空闲高端口。"""
+    pref = int(preferred)
+    checker = probe_fn or _is_tcp_port_free
+    if pref > 0 and checker(pref):
+        return pref
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            candidate = int(sock.getsockname()[1])
+        if probe_fn is None or probe_fn(candidate):
+            return candidate
+    except OSError:
+        pass
+    base = pref if pref > 0 else 9222
+    for offset in range(1, 200):
+        cand = base + offset
+        if cand <= 65535 and checker(cand):
+            return cand
+    return pref
+
+
+def _default_fetch_cdp_cookies(target_port: int) -> dict[str, str] | None:
+    from .auth_providers import GenericCDPProvider
+
+    provider = GenericCDPProvider(
+        name=f"cdp:{int(target_port)}",
+        cdp_url=f"http://127.0.0.1:{int(target_port)}",
+        ports=(int(target_port),),
+        timeout=1.0,
+    )
+    bundle = provider.fetch()
+    if bundle is not None and bundle.cookies:
+        return dict(bundle.cookies)
+    return None
+
+
+def _invoke_cdp_fetch(fn: Callable[..., Any], target_port: int) -> dict[str, str] | None:
+    try:
+        sig = inspect.signature(fn)
+        positional = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+        raw = fn() if (not positional and not has_varargs) else fn(target_port)
+    except (ValueError, TypeError):
+        raw = fn(target_port)
+    return raw if isinstance(raw, dict) else None
+
+
+def wait_for_cdp_cookies(
+    port: int,
+    *,
+    timeout_s: float = 180.0,
+    poll_interval_s: float = 1.5,
+    fetch_fn: Callable[..., dict[str, str] | None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> dict[str, str] | None:
+    """轮询本机 CDP 端口，直到捕获包含 __Secure-1PSID 的有效 Cookie 字典或超时返回 None。"""
+    target_port = int(port)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    interval = max(0.0, float(poll_interval_s))
+    sleeper = sleep_fn or time.sleep
+    fetcher = fetch_fn or _default_fetch_cdp_cookies
+
+    while True:
+        try:
+            cookies = _invoke_cdp_fetch(fetcher, target_port)
+        except Exception:  # noqa: BLE001
+            cookies = None
+        if isinstance(cookies, dict) and str(cookies.get("__Secure-1PSID") or "").strip():
+            return {
+                str(k): str(v)
+                for k, v in cookies.items()
+                if str(k).strip() and str(v).strip()
+            }
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return None
+        if interval > 0.0:
+            sleeper(min(interval, remaining))
+
+
 def launch_chrome_cdp(
     *,
     browser: str = "auto",
@@ -838,6 +940,8 @@ def launch_chrome_cdp(
     profile_dir: Path | None = None,
     browser_env: BrowserEnvironment | None = None,
     spawn_fn: Callable[..., Any] | None = None,
+    auto_fallback_port: bool = True,
+    port_probe_fn: Callable[[int], bool] | None = None,
 ) -> dict[str, Any]:
     """使用独立配置目录在 127.0.0.1:<port> 启动 Chrome / Chromium 调试窗口供用户登录 Gemini。"""
     env = browser_env or detect_browser_environment(probe_cdp=False)
@@ -873,11 +977,19 @@ def launch_chrome_cdp(
             "guidance": list(env.guidance_lines),
         }
 
+    requested_port = int(port)
+    chosen_port = (
+        _pick_available_port(requested_port, probe_fn=port_probe_fn)
+        if auto_fallback_port
+        else requested_port
+    )
+
     prof = profile_dir or (Path.home() / ".config" / "gemini-subagent" / "chrome-cdp-profile")
     prof.mkdir(parents=True, exist_ok=True)
+    # 严禁追加 --remote-allow-origins=*，仅监听本机回环地址
     cmd = [
         chosen.executable_path,
-        f"--remote-debugging-port={int(port)}",
+        f"--remote-debugging-port={chosen_port}",
         "--remote-debugging-address=127.0.0.1",
         f"--user-data-dir={prof}",
         "--no-first-run",
@@ -899,7 +1011,10 @@ def launch_chrome_cdp(
         "browser": chosen.browser_id,
         "display_name": chosen.display_name,
         "executable": chosen.executable_path,
-        "cdp_url": f"http://127.0.0.1:{int(port)}",
+        "port": chosen_port,
+        "requested_port": requested_port,
+        "port_fallback_applied": chosen_port != requested_port,
+        "cdp_url": f"http://127.0.0.1:{chosen_port}",
         "profile_dir": str(prof),
-        "next_step": f"请在弹出的 {chosen.display_name} 窗口完成 Google / Gemini 登录，然后运行 `gemini-subagent login --cdp-port {int(port)}` 同步会话。",
+        "next_step": f"请在弹出的 {chosen.display_name} 窗口完成 Google / Gemini 登录，然后运行 `gemini-subagent login --cdp-port {chosen_port}` 同步会话。",
     }

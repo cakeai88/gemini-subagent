@@ -92,7 +92,7 @@ flowchart LR
 | **Desktop 完成感知唤醒** | 固定周期 `sleep(1.0s)` 忙轮询检查 `result.md`。 | macOS 内核 `select.kqueue()` (`EVFILT_VNODE`) 文件写入瞬时唤醒。 | `916.905 ms` -> `0.0069 ms`（均值 **`132884.8x`**） |
 | **单账号全局并发防风控** | 双上游各自并发，未做跨通道账号级总在途约束。 | 默认 `single_account` Fail-Closed 硬上限（`Cloud + Desktop <= 3`，单通道 `<= 2`，错峰 `1.5s/3.0s`）；命中 `429`/`8`/`1030`/`1037`/`1087` 秒降并发至 `1` 并冷却；仅双账号指纹核验后放开 `4+4`。 | 单测验证 4+4 突发在默认单账号下实测峰值严格 `<= 3`，同号/缺指纹 100% 强制回落 |
 | **侧栏任务零抢焦点源头命名** | 预建槽位发送“初始化”提示且派活提示词无主题，导致侧栏全堆满“初始化后台复用会话”。 | 从首条提示词源头根治：派活首行自动注入 `任务主题：<brief.md 首行>`，预建槽位首行注入 `<目录名> 后台任务槽 #N`，由 Gemini 原生自动命名，**彻底禁用自动 GUI `rename-conv`，零弹窗、零抢占鼠标与焦点**。 | 消除“初始化”占位标题且 0 次自动鼠标/焦点抢占，单测物理锁死防回归 |
-| **模型保真与 Seatbelt 自愈** | 未强制回读 `model_actual`/`model_tier`；外链 `.venv` 遇 Seatbelt 报 `exit 126`。 | Cloud 强制断言 `model_actual` 防静默降级 `Hydrogen`；Desktop 全路径强锁 `Neon` 并自动自愈 `.venv/_python` 相对软链。 | `tests/` 全套 **`60/60`** 测试用例通过（`0 failed`，含 macOS/Windows/Linux 跨平台与浏览器模拟） |
+| **模型保真与 Seatbelt 自愈** | 未强制回读 `model_actual`/`model_tier`；外链 `.venv` 遇 Seatbelt 报 `exit 126`。 | Cloud 强制断言 `model_actual` 防静默降级 `Hydrogen`；Desktop 全路径强锁 `Neon` 并自动自愈 `.venv/_python` 相对软链。 | `tests/` 全套 **`69/69`** 测试用例通过（`0 failed`，含 macOS/Windows/Linux 跨平台、槽位分类器、原子 `0600` 与 MCP 防污染验证） |
 <!-- BENCHMARK_TABLE_END -->
 
 在任意开发机零外网复现基准测试的标准命令：
@@ -141,9 +141,14 @@ gemini-subagent login
 # 显式使用推荐的 Ego Lite 协同浏览器
 gemini-subagent login --browser ego
 
-# Windows Chrome v20 推荐：启动独立调试窗口登录，或从任意浏览器复制 cURL 剪贴板秒连
-gemini-subagent login --launch-chrome-cdp
+# Windows Chrome v20 推荐：启动独立调试窗口并自动等待捕获登录态（单命令闭环），或从任意浏览器复制 cURL 剪贴板/标准输入秒连
+gemini-subagent login --launch-chrome-cdp --wait
 gemini-subagent login --clipboard
+cat curl.txt | gemini-subagent login --stdin
+
+# 一键生成各客户端 MCP JSON 配置（自动填充绝对路径，避免 GUI 客户端 PATH 丢失）
+gemini-subagent mcp-config --client cursor
+gemini-subagent mcp-config --client claude-code
 
 # 仅探测当前机器浏览器生态与登录建议（不写入凭据）
 gemini-subagent login --detect-only

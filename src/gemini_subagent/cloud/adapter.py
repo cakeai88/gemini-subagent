@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import subprocess
+import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +16,107 @@ from ..router.models import ChannelHealth, HealthLevel, TaskSpec, TaskStatus, Un
 from .auth_providers import AuthBundle, REQUIRED_COOKIE_KEYS
 from .browser_detect import detect_browser_environment
 from .engine import CloudConfig, CloudEngine
+
+
+def _harden_windows_file_acl(path: Path) -> bool:
+    """在 Windows 下收紧敏感文件 ACL，仅授予当前用户读写权限；非 Windows 或失败静默返回 False。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        username = os.environ.get("USERNAME", "").strip()
+        if not username:
+            import getpass
+
+            username = getpass.getuser().strip()
+        if not username:
+            return False
+        proc = subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            shell=False,
+        )
+        return proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _atomic_write_text_0600(target: Path, content: str) -> None:
+    """同目录以 0600 权限原子创建临时文件并 os.replace 替换目标，消除 0644 竞态窗口。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    raw_bytes = content.encode("utf-8")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "wb") as fp:
+            fd = -1
+            fp.write(raw_bytes)
+            fp.flush()
+            try:
+                os.fsync(fp.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, target)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _harden_windows_file_acl(target)
+
+
+def _resolve_upstream_session_state_path() -> Path:
+    agx_home = os.environ.get("AGX_HOME", "").strip()
+    if agx_home:
+        return Path(agx_home).expanduser() / "session_state.json"
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    cfg_root = Path(xdg_cfg).expanduser() if xdg_cfg else (Path.home() / ".config")
+    return cfg_root / "agx" / "session_state.json"
+
+
+def _sync_upstream_session_state(cookie_fingerprint: str) -> str:
+    """若上游 session_state.json 存在且 Cookie 指纹变化，清除旧 SNlM0e 并记录新指纹防串号。"""
+    state_file = _resolve_upstream_session_state_path()
+    if not state_file.is_file():
+        return ""
+    try:
+        raw = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+
+    prev_fp = str(raw.get("cookie_fingerprint") or "")
+    if prev_fp == cookie_fingerprint:
+        return "unchanged"
+
+    had_snlm0e = bool(raw.get("snlm0e") or raw.get("SNlM0e"))
+    if "snlm0e" in raw:
+        raw["snlm0e"] = ""
+    if "SNlM0e" in raw:
+        raw["SNlM0e"] = ""
+    raw["cookie_fingerprint"] = cookie_fingerprint
+    try:
+        _atomic_write_text_0600(
+            state_file,
+            json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+        )
+    except OSError:
+        return "update_failed"
+    return "cleared_stale_snlm0e" if had_snlm0e else "fingerprint_updated"
 
 
 class CloudChannelAdapter:
@@ -31,11 +137,19 @@ class CloudChannelAdapter:
         source: str,
         config_dir: Path | None = None,
     ) -> AuthBundle:
-        """持久化 Cookie 至 0600 配置文件并刷新 AuthManager 磁盘缓存。"""
+        """原子持久化 Cookie 至 0600 配置文件、记录指纹并刷新 AuthManager 磁盘缓存。"""
         missing = [k for k in REQUIRED_COOKIE_KEYS if not cookies.get(k)]
         if missing:
             raise ValueError(f"缺少必需的 Google 会话 Cookie 字段: {', '.join(missing)}")
-        bundle = AuthBundle(cookies=dict(cookies), source=source, fetched_at=time.time())
+        cookie_fingerprint = hashlib.sha256(
+            str(cookies.get("__Secure-1PSID", "")).encode("utf-8")
+        ).hexdigest()[:12]
+        bundle = AuthBundle(
+            cookies=dict(cookies),
+            source=source,
+            fetched_at=time.time(),
+            diagnostics={"cookie_fingerprint": cookie_fingerprint},
+        )
         cfg_dir = config_dir or Path(
             os.environ.get("GEMINI_SUBAGENT_CONFIG_DIR", str(Path.home() / ".config" / "gemini-subagent"))
         ).expanduser()
@@ -45,11 +159,13 @@ class CloudChannelAdapter:
         except OSError:
             pass
         cookie_file = cfg_dir / "cookie.txt"
-        cookie_file.write_text(bundle.cookie_header + "\n", encoding="utf-8")
-        try:
-            os.chmod(cookie_file, 0o600)
-        except OSError:
-            pass
+        _atomic_write_text_0600(cookie_file, bundle.cookie_header + "\n")
+
+        sync_status = _sync_upstream_session_state(cookie_fingerprint)
+        if sync_status:
+            bundle.diagnostics["session_state_sync"] = sync_status
+
+        self.engine.transport_pool.xsrf_cache.invalidate()
         self.engine.auth_manager._write_disk_cache(bundle)
         self.engine.auth_manager._mem_bundle = bundle
         return bundle

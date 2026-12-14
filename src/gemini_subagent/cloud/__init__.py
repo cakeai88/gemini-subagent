@@ -28,6 +28,7 @@ from .browser_detect import (
     launch_chrome_cdp,
     parse_cookies_from_text,
     read_clipboard_text,
+    wait_for_cdp_cookies,
 )
 from .file_lock import advisory_file_lock, lock_fd, unlock_fd
 from .engine import CloudConfig, CloudEngine, load_upstream_module, patch_upstream
@@ -114,6 +115,7 @@ __all__ = [
     "read_clipboard_text",
     "slice_response_text",
     "unlock_fd",
+    "wait_for_cdp_cookies",
     "with_auth_retry",
     "write_json_atomic",
 ]

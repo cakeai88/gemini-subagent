@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import builtins
+import hashlib
 import importlib
+import io
 import json
+import os
+import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,9 +24,19 @@ from gemini_subagent.cloud import (
     launch_chrome_cdp,
     parse_cookies_from_text,
 )
+from gemini_subagent.cloud.adapter import _harden_windows_file_acl
+from gemini_subagent.cloud.browser_detect import _pick_available_port, wait_for_cdp_cookies
 from gemini_subagent.desktop import DesktopChannelAdapter, create_desktop_adapter, resolve_helper_binary
-from gemini_subagent.router import ChannelUnavailableError, HealthLevel, SubagentDoctor, SubagentRouter, TaskSpec
-from gemini_subagent.router.cli import _run_login, build_parser, main as cli_main
+from gemini_subagent.router import (
+    ChannelHealth,
+    ChannelUnavailableError,
+    HealthLevel,
+    SubagentDoctor,
+    SubagentRouter,
+    TaskSpec,
+    UnifiedMCPServer,
+)
+from gemini_subagent.router.cli import _run_login, build_mcp_config, build_parser, main as cli_main
 
 
 # =========================================================================
@@ -210,10 +225,12 @@ def test_windows_cloud_only_browser_detection_and_cdp_launcher(tmp_path: Path) -
         profile_dir=tmp_path / "win-cdp",
         browser_env=win_chrome,
         spawn_fn=lambda cmd, **kw: spawned.append((cmd, kw)),
+        port_probe_fn=lambda _p: True,
     )
     assert res["ok"] is True
     assert spawned[0][0][0] == chrome_exe
     assert "--remote-debugging-port=9222" in spawned[0][0]
+    assert "--remote-allow-origins=*" not in spawned[0][0]
     assert "start_new_session" not in spawned[0][1]
 
     # Desktop 通道在 Windows 下清晰返回 ERR_DESKTOP_MACOS_ONLY
@@ -348,3 +365,319 @@ def test_cli_login_detect_only_and_file_import(
     import_doc = json.loads(capsys.readouterr().out)
     assert import_doc["ok"] is True
     assert import_doc["cookie_keys"] == 2
+
+
+# =========================================================================
+# 4. 安全与零摩擦登录配置加固（原子 0600 / CDP 等待 / stdin / mcp-config / stdio 守卫）
+# =========================================================================
+
+
+def test_atomic_0600_cookie_save_fingerprint_and_windows_acl(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验收 1：原子 0600 落盘无临时文件残留、记录 cookie_fingerprint、指纹变化清除旧 SNlM0e 与 Windows ACL。"""
+    monkeypatch.setenv("SUBAGENT_HOME", str(tmp_path / "h"))
+    monkeypatch.setenv("SUBAGENT_CLOUD_CACHE_DIR", str(tmp_path / "c"))
+    monkeypatch.setenv("GEMINI_SUBAGENT_CONFIG_DIR", str(tmp_path / "cfg"))
+    agx_dir = tmp_path / "agx"
+    agx_dir.mkdir(parents=True)
+    monkeypatch.setenv("AGX_HOME", str(agx_dir))
+
+    state_file = agx_dir / "session_state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "snlm0e": "old_snlm",
+                "SNlM0e": "old_snlm",
+                "cookie_fingerprint": "000000000000",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    open_modes: list[int] = []
+    real_open = os.open
+
+    def _spy_open(path: Any, flags: int, mode: int = 0o777, *args: Any, **kwargs: Any) -> int:
+        if ".cookie.txt." in str(path):
+            open_modes.append(mode)
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _spy_open)
+
+    adapter = CloudChannelAdapter()
+    bundle = adapter.save_cookie_bundle(
+        {"__Secure-1PSID": "psid_a1", "SAPISID": "sapi_a1"},
+        source="unit_test",
+    )
+    expected_fp = hashlib.sha256(b"psid_a1").hexdigest()[:12]
+    assert bundle.diagnostics["cookie_fingerprint"] == expected_fp
+    assert bundle.diagnostics["session_state_sync"] == "cleared_stale_snlm0e"
+    assert open_modes == [0o600]
+
+    cookie_file = tmp_path / "cfg" / "cookie.txt"
+    assert cookie_file.is_file()
+    assert not list((tmp_path / "cfg").glob(".cookie.txt.*.tmp"))
+    if sys.platform != "win32":
+        assert stat.S_IMODE(cookie_file.stat().st_mode) == 0o600
+
+    updated_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert updated_state["cookie_fingerprint"] == expected_fp
+    assert updated_state["snlm0e"] == ""
+    assert updated_state["SNlM0e"] == ""
+
+    # 同一账号再次写入时指纹未变，不重复清空已刷新出的有效 snlm0e
+    updated_state["snlm0e"] = "fresh_tok"
+    state_file.write_text(json.dumps(updated_state), encoding="utf-8")
+    same_bundle = adapter.save_cookie_bundle(
+        {"__Secure-1PSID": "psid_a1", "SAPISID": "sapi_a1"},
+        source="unit_test",
+    )
+    assert same_bundle.diagnostics["session_state_sync"] == "unchanged"
+    assert json.loads(state_file.read_text(encoding="utf-8"))["snlm0e"] == "fresh_tok"
+
+    # 切换账号后指纹变化，再次清除旧 snlm0e
+    other_bundle = adapter.save_cookie_bundle(
+        {"__Secure-1PSID": "psid_b2", "SAPISID": "sapi_b2"},
+        source="unit_test",
+    )
+    expected_fp2 = hashlib.sha256(b"psid_b2").hexdigest()[:12]
+    assert other_bundle.diagnostics["cookie_fingerprint"] == expected_fp2
+    assert other_bundle.diagnostics["session_state_sync"] == "cleared_stale_snlm0e"
+    assert json.loads(state_file.read_text(encoding="utf-8"))["snlm0e"] == ""
+
+    # Windows ACL 加固：非 win32 返回 False；模拟 win32 调用 icacls (shell=False) 且失败不抛错
+    if sys.platform != "win32":
+        assert _harden_windows_file_acl(cookie_file) is False
+
+    seen_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        seen_calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("USERNAME", "alice")
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    assert _harden_windows_file_acl(cookie_file) is True
+    assert seen_calls[0][0] == ["icacls", str(cookie_file), "/inheritance:r", "/grant:r", "alice:(R,W)"]
+    assert seen_calls[0][1].get("shell") is False
+
+    def _fail_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise FileNotFoundError("icacls missing")
+
+    monkeypatch.setattr(subprocess, "run", _fail_run)
+    assert _harden_windows_file_acl(cookie_file) is False
+
+
+def test_cdp_port_fallback_and_wait_for_cdp_cookies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """验收 2：CDP 端口占用自动回退，且 wait_for_cdp_cookies 前 2 次空、第 3 次返回有效 Cookie 自动捕获。"""
+    picked_free = _pick_available_port(9222, probe_fn=lambda p: p == 9222)
+    assert picked_free == 9222
+    picked_fallback = _pick_available_port(9222, probe_fn=lambda p: p != 9222)
+    assert picked_fallback != 9222 and picked_fallback > 0
+
+    chrome_bin = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    benv = detect_browser_environment(
+        platform_name="darwin",
+        path_exists_fn=lambda p: p == chrome_bin,
+        which_fn=lambda _b: None,
+        default_browser_override="chrome",
+        probe_cdp=False,
+    )
+    spawned: list[list[str]] = []
+    launch_res = launch_chrome_cdp(
+        browser="auto",
+        port=9222,
+        profile_dir=tmp_path / "cdp-prof",
+        browser_env=benv,
+        spawn_fn=lambda cmd, **_kw: spawned.append(cmd),
+        port_probe_fn=lambda p: p != 9222,
+    )
+    assert launch_res["ok"] is True
+    assert launch_res["port_fallback_applied"] is True
+    assert launch_res["port"] != 9222
+    assert f"--remote-debugging-port={launch_res['port']}" in spawned[0]
+    assert "--remote-allow-origins=*" not in spawned[0]
+
+    # wait_for_cdp_cookies：第 1 次 None、第 2 次缺必需键、第 3 次返回有效 Cookie
+    responses: list[dict[str, str] | None] = [
+        None,
+        {"SAPISID": "only_sapi"},
+        {"__Secure-1PSID": "psid_cdp1", "SAPISID": "sapi_cdp1"},
+    ]
+    seen_ports: list[int] = []
+
+    def _fake_fetch(port: int) -> dict[str, str] | None:
+        seen_ports.append(port)
+        idx = min(len(seen_ports) - 1, len(responses) - 1)
+        return responses[idx]
+
+    captured = wait_for_cdp_cookies(
+        9333,
+        timeout_s=2.0,
+        poll_interval_s=0.0,
+        fetch_fn=_fake_fetch,
+    )
+    assert captured == {"__Secure-1PSID": "psid_cdp1", "SAPISID": "sapi_cdp1"}
+    assert seen_ports == [9333, 9333, 9333]
+
+    # 超时返回 None
+    assert (
+        wait_for_cdp_cookies(
+            9333,
+            timeout_s=0.01,
+            poll_interval_s=0.005,
+            fetch_fn=lambda _p: None,
+        )
+        is None
+    )
+
+    # login --launch-chrome-cdp --wait 端到端自动等待落盘
+    monkeypatch.setenv("SUBAGENT_HOME", str(tmp_path / "h"))
+    monkeypatch.setenv("SUBAGENT_CLOUD_CACHE_DIR", str(tmp_path / "c"))
+    monkeypatch.setenv("GEMINI_SUBAGENT_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("AGX_HOME", str(tmp_path / "agx"))
+
+    parser = build_parser()
+    args = parser.parse_args(["login", "--launch-chrome-cdp", "--wait", "--wait-timeout", "5", "--json"])
+    rc = _run_login(
+        args,
+        browser_env=benv,
+        cdp_launcher=lambda **_kw: {
+            "ok": True,
+            "browser": "chrome",
+            "display_name": "Google Chrome",
+            "port": 9444,
+            "cdp_url": "http://127.0.0.1:9444",
+            "next_step": "done",
+        },
+        cdp_waiter=lambda p, timeout_s: {"__Secure-1PSID": "psid_w1", "SAPISID": "sapi_w1"} if p == 9444 else None,
+    )
+    assert rc == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["ok"] is True
+    assert doc["waited"] is True
+    assert doc["port"] == 9444
+    assert doc["source"] == "cdp:9444"
+    assert (tmp_path / "cfg" / "cookie.txt").is_file()
+
+
+def test_cli_login_stdin_json_import(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """验收 3：无头 Linux 通过 `login --stdin --json` 从标准输入导入 Copy as cURL。"""
+    monkeypatch.setenv("SUBAGENT_HOME", str(tmp_path / "h"))
+    monkeypatch.setenv("SUBAGENT_CLOUD_CACHE_DIR", str(tmp_path / "c"))
+    monkeypatch.setenv("GEMINI_SUBAGENT_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("AGX_HOME", str(tmp_path / "agx"))
+
+    curl_payload = (
+        "curl 'https://gemini.google.com/app' "
+        "-H 'cookie: __Secure-1PSID=psid_in1; SAPISID=sapi_in2'"
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(curl_payload))
+    rc = cli_main(["login", "--stdin", "--json"])
+    assert rc == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["ok"] is True
+    assert doc["source"] == "stdin"
+    assert doc["cookie_keys"] == 2
+    assert doc["cookie_fingerprint"] == hashlib.sha256(b"psid_in1").hexdigest()[:12]
+    assert (tmp_path / "cfg" / "cookie.txt").is_file()
+
+
+def test_cli_mcp_config_cursor_outputs_valid_json_with_real_executable(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """验收 4：`mcp-config --client cursor` 输出纯净合法 JSON，含真实可执行路径与单账号拓扑变量。"""
+    rc = cli_main(["mcp-config", "--client", "cursor"])
+    assert rc == 0
+    raw = capsys.readouterr().out
+    doc = json.loads(raw)
+    assert "mcpServers" in doc
+    assert "gemini-subagent" in doc["mcpServers"]
+    entry = doc["mcpServers"]["gemini-subagent"]
+    assert os.path.isabs(entry["command"])
+    assert Path(entry["command"]).is_file()
+    assert entry["args"][-5:] == ["mcp-serve", "--transport", "stdio", "--compat-only", "all"]
+    assert entry["env"] == {
+        "SUBAGENT_ACCOUNT_TOPOLOGY": "single_account",
+        "PYTHONUNBUFFERED": "1",
+    }
+
+    # 无独立命令行脚本时准确回落至 sys.executable -m gemini_subagent.router.cli
+    fallback_cfg = build_mcp_config("claude-code", which_fn=lambda _name: None, executable=sys.executable)
+    fb_entry = fallback_cfg["mcpServers"]["gemini-subagent"]
+    assert Path(fb_entry["command"]).is_file()
+    if fb_entry["command"] == os.path.abspath(sys.executable):
+        assert fb_entry["args"] == [
+            "-m",
+            "gemini_subagent.router.cli",
+            "mcp-serve",
+            "--transport",
+            "stdio",
+            "--compat-only",
+            "all",
+        ]
+
+
+def test_mcp_serve_stdio_isolates_print_noise_to_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验收 5：`UnifiedMCPServer.serve_stdio` 期间内部 print('noise') 落入 stderr，绝不污染 JSON-RPC 输出流。"""
+
+    class _NoisyCloudStub:
+        def auth_status(self) -> dict[str, Any]:
+            print("noise")
+            return {"authenticated": True, "ttl_sec": 60}
+
+        def health_probe(self, *, deep: bool = False) -> ChannelHealth:
+            del deep
+            return ChannelHealth(channel="cloud", status=HealthLevel.HEALTHY)
+
+    router = SubagentRouter(cloud_adapter=_NoisyCloudStub(), desktop_adapter=None, lazy_load=False)
+    server = UnifiedMCPServer(router)
+
+    requests = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "agx_auth_status", "arguments": {}},
+                }
+            ),
+        ]
+    ) + "\n"
+
+    proto_in = io.StringIO(requests)
+    proto_out = io.StringIO()
+    captured_err = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", captured_err)
+
+    server.serve_stdio(stdin=proto_in, stdout=proto_out)
+
+    raw_out = proto_out.getvalue()
+    assert "noise" not in raw_out
+    assert "noise" in captured_err.getvalue()
+
+    lines = [ln for ln in raw_out.splitlines() if ln.strip()]
+    assert len(lines) == 2
+    resp_init = json.loads(lines[0])
+    resp_call = json.loads(lines[1])
+    assert resp_init["id"] == 1
+    assert resp_init["result"]["serverInfo"]["name"] == "gemini-subagent"
+    assert resp_call["id"] == 2
+    tool_payload = json.loads(resp_call["result"]["content"][0]["text"])
+    assert tool_payload["ok"] is True
+    assert tool_payload["authenticated"] is True

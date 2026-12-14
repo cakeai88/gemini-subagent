@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, TextIO
 
 from .concurrency_guard import (
     AccountTopology,
@@ -672,20 +673,28 @@ class UnifiedMCPServer:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
-    def serve_stdio(self) -> None:
-        """以标准输入输出 JSON-RPC 行协议运行 MCP 服务。"""
-        for line in sys.stdin:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                msg = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            resp = self.handle_jsonrpc_message(msg)
-            if resp is not None:
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+    def serve_stdio(
+        self,
+        *,
+        stdin: TextIO | None = None,
+        stdout: TextIO | None = None,
+    ) -> None:
+        """以标准输入输出 JSON-RPC 行协议运行 MCP 服务（重定向内部 stdout 噪音至 stderr）。"""
+        proto_in = stdin if stdin is not None else sys.stdin
+        proto_out = stdout if stdout is not None else sys.stdout
+        with contextlib.redirect_stdout(sys.stderr):
+            for line in proto_in:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    msg = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                resp = self.handle_jsonrpc_message(msg)
+                if resp is not None:
+                    proto_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                    proto_out.flush()
 
 
 MCPServer = UnifiedMCPServer

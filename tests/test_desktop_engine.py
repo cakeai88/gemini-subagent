@@ -681,3 +681,299 @@ def test_extract_conv_title_from_brief_eliminates_init_placeholder(tmp_path: Pat
     swift_src = (Path(__file__).resolve().parents[1] / "native/macos/ax_helper.swift").read_text(encoding="utf-8")
     assert "初始化后台复用会话槽位" not in swift_src
     assert "任务主题：" in swift_src
+
+
+def test_classify_pool_slots_orthogonal_and_lazy_lease_gc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runner, "TASKS_DIR", tmp_path / "empty_tasks")
+    mount_a = tmp_path / "mount_a"
+    mount_b = tmp_path / "mount_b"
+    mount_a.mkdir()
+    mount_b.mkdir()
+    now = 1_800_000_000.0
+
+    pool: dict[str, Any] = {
+        "conversations": {
+            "conv_healthy": {
+                "mount_dir": str(mount_a),
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 2,
+                "last_used_ts": now - 50.0,
+                "last_done": True,
+                "last_outcome": "done",
+                "reserved_until": 0.0,
+            },
+            "conv_expired": {
+                "mount_dir": str(mount_a),
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 1,
+                "last_used_ts": now - 100.0,
+                "last_done": True,
+                "last_outcome": "done",
+                "reserved_until": now - 30.0,
+            },
+            "conv_reserved": {
+                "mount_dir": str(mount_a),
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 0,
+                "last_used_ts": now - 10.0,
+                "last_done": True,
+                "last_outcome": "done",
+                "reserved_until": now + 1800.0,
+            },
+            "conv_unhealthy": {
+                "mount_dir": str(mount_a),
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 0,
+                "last_used_ts": now - 20.0,
+                "last_done": False,
+                "last_outcome": "timeout",
+                "reserved_until": 0.0,
+            },
+        }
+    }
+
+    res = runner.classify_pool_slots(pool, str(mount_a), now_ts=now, unfinished_convs=set())
+    assert res["mount_dir"] == os.path.realpath(str(mount_a))
+    assert res["mutated"] is True
+    assert pool["conversations"]["conv_expired"]["reserved_until"] == 0.0
+    assert res["usable_idle_ids"] == ["conv_expired", "conv_healthy"]
+    assert res["busy_ids"] == []
+    assert res["reserved_ids"] == ["conv_reserved"]
+    assert res["unhealthy_idle_ids"] == ["conv_unhealthy"]
+    assert set(res["excluded_ids"]) == {"conv_reserved", "conv_unhealthy"}
+    assert res["excluded_reasons"] == {
+        "reserved_active": 1,
+        "unhealthy_last_outcome": 1,
+    }
+
+    # 幂等性校验：已归零租约不再触发 mutated
+    res_again = runner.classify_pool_slots(pool, str(mount_a), now_ts=now, unfinished_convs=set())
+    assert res_again["mutated"] is False
+    assert res_again["usable_idle_ids"] == ["conv_expired", "conv_healthy"]
+
+    # 脏时钟 (> now + 86400)、活跃 busy、unfinished_convs 与其他挂载目录隔离
+    pool["conversations"]["conv_dirty_clock"] = {
+        "mount_dir": str(mount_a),
+        "status": "idle",
+        "busy_pid": 0,
+        "turns": 0,
+        "last_used_ts": now - 200.0,
+        "last_done": True,
+        "last_outcome": "done",
+        "reserved_until": now + 90_000.0,
+    }
+    pool["conversations"]["conv_busy"] = {
+        "mount_dir": str(mount_a),
+        "status": "busy",
+        "busy_pid": os.getpid(),
+        "turns": 3,
+        "last_used_ts": now,
+        "last_done": False,
+        "last_outcome": "running",
+    }
+    pool["conversations"]["conv_unfinished"] = {
+        "mount_dir": str(mount_a),
+        "status": "idle",
+        "busy_pid": 0,
+        "turns": 1,
+        "last_used_ts": now - 5.0,
+    }
+    pool["conversations"]["conv_other_mount"] = {
+        "mount_dir": str(mount_b),
+        "status": "idle",
+        "busy_pid": 0,
+        "turns": 0,
+        "last_used_ts": now - 10.0,
+        "last_done": True,
+        "last_outcome": "done",
+    }
+
+    res_ext = runner.classify_pool_slots(
+        pool,
+        str(mount_a),
+        now_ts=now,
+        unfinished_convs={"conv_unfinished"},
+    )
+    assert res_ext["mutated"] is True
+    assert pool["conversations"]["conv_dirty_clock"]["reserved_until"] == 0.0
+    assert res_ext["usable_idle_ids"] == ["conv_dirty_clock", "conv_expired", "conv_healthy"]
+    assert res_ext["busy_ids"] == ["conv_busy"]
+    assert res_ext["reserved_ids"] == ["conv_reserved"]
+    assert res_ext["unhealthy_idle_ids"] == ["conv_unfinished", "conv_unhealthy"]
+    assert "conv_other_mount" in res_ext["excluded_ids"]
+    assert res_ext["excluded_reasons"] == {
+        "busy_active": 1,
+        "reserved_active": 1,
+        "unhealthy_last_outcome": 2,
+    }
+
+    # 向后兼容签名验证：pool_candidates_for_mount 复用 classify_pool_slots
+    pref, excl = runner.pool_candidates_for_mount(
+        {
+            "conversations": {
+                "conv_dirty_clock": pool["conversations"]["conv_dirty_clock"],
+                "conv_other_mount": pool["conversations"]["conv_other_mount"],
+            }
+        },
+        str(mount_a),
+    )
+    assert pref == ["conv_dirty_clock"]
+    assert "conv_other_mount" in excl
+
+
+def test_classify_pool_slots_symlink_and_realpath_consistency(tmp_path: Path) -> None:
+    real_mount = tmp_path / "real_workspace"
+    real_mount.mkdir()
+    link_mount = tmp_path / "link_workspace"
+    link_mount.symlink_to(real_mount)
+    now = 1_800_000_000.0
+
+    pool: dict[str, Any] = {
+        "conversations": {
+            "c_via_link": {
+                "mount_dir": f"{link_mount}/",
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 1,
+                "last_used_ts": now - 40.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+            "c_via_real": {
+                "mount_dir": str(real_mount),
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 2,
+                "last_used_ts": now - 20.0,
+                "last_done": True,
+                "last_outcome": "done",
+            },
+        }
+    }
+
+    from_link = runner.classify_pool_slots(pool, str(link_mount), now_ts=now, unfinished_convs=set())
+    from_real = runner.classify_pool_slots(pool, str(real_mount), now_ts=now, unfinished_convs=set())
+    assert from_link["mount_dir"] == from_real["mount_dir"] == os.path.realpath(str(real_mount))
+    assert from_link["usable_idle_ids"] == from_real["usable_idle_ids"] == ["c_via_link", "c_via_real"]
+
+
+def test_cmd_pool_free_and_pool_status_unified_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import types
+
+    state_dir = tmp_path / "state"
+    tasks_dir = state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    mount_dir = tmp_path / "project_root"
+    mount_dir.mkdir()
+
+    monkeypatch.setattr(runner, "STATE_DIR", state_dir)
+    monkeypatch.setattr(runner, "TASKS_DIR", tasks_dir)
+    monkeypatch.setattr(runner, "POOL_FILE", state_dir / "conv_pool.json")
+    monkeypatch.setattr(runner, "LOCK_FILE", state_dir / "dispatch.lock")
+    monkeypatch.setattr(runner, "LOCK_QUEUE_DIR", state_dir / "lock_queue")
+    monkeypatch.setattr(
+        runner,
+        "run_helper_json",
+        lambda _argv, **_kw: (0, {"ok": True, "folder_mode": "exact", "mount_dir": str(mount_dir)}),
+    )
+
+    now = time.time()
+    pool_data = {
+        "conversations": {
+            "c_res": {
+                "mount_dir": str(mount_dir),
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 1,
+                "last_used_ts": now - 30.0,
+                "last_done": True,
+                "last_outcome": "done",
+                "reserved_until": now + 1200.0,
+                "conv_title": "保留中的槽位",
+            },
+            "c_bad": {
+                "mount_dir": str(mount_dir),
+                "status": "idle",
+                "busy_pid": 0,
+                "turns": 2,
+                "last_used_ts": now - 60.0,
+                "last_done": False,
+                "last_outcome": "timeout",
+                "reserved_until": 0.0,
+                "conv_title": "异常待恢复槽位",
+            },
+        }
+    }
+    (state_dir / "conv_pool.json").write_text(json.dumps(pool_data, ensure_ascii=False), encoding="utf-8")
+
+    rc_json = runner.cmd_pool_free(types.SimpleNamespace(dir=str(mount_dir), json=True))
+    out_json = json.loads(capsys.readouterr().out)
+    assert rc_json == 1
+    assert out_json["free_count"] == 0
+    assert out_json["usable_idle_count"] == 0
+    assert out_json["reserved_count"] == 1
+    assert out_json["unhealthy_idle_count"] == 1
+    assert out_json["excluded_reasons"] == {
+        "reserved_active": 1,
+        "unhealthy_last_outcome": 1,
+    }
+
+    rc_txt = runner.cmd_pool_free(types.SimpleNamespace(dir=str(mount_dir), json=False))
+    out_txt = capsys.readouterr().out
+    assert rc_txt == 1
+    assert "idle=0" in out_txt
+    assert "reserved=1" in out_txt
+    assert "unhealthy=1" in out_txt
+    assert "不可复用原因" in out_txt
+
+    rc_status = runner.cmd_pool_status(types.SimpleNamespace())
+    out_status = capsys.readouterr().out
+    assert rc_status == 0
+    assert "保留剩余=" in out_status
+    assert "待恢复(last_done=False)" in out_status
+    assert "标题=保留中的槽位" in out_status
+    assert "标题=异常待恢复槽位" in out_status
+
+
+def test_build_prompt_reused_slot_boundary_and_slot_title_strip(tmp_path: Path) -> None:
+    p_new = runner.build_prompt(tmp_path, str(tmp_path), "task_002", task_title="审计单测", is_reused_slot=False)
+    assert p_new.startswith("任务主题：审计单测\n")
+
+    p_reused = runner.build_prompt(tmp_path, str(tmp_path), "task_002", task_title="审计单测", is_reused_slot=True)
+    assert p_reused.startswith("[TASK task_002 | 审计单测]\n")
+
+    p_reused_empty = runner.build_prompt(tmp_path, str(tmp_path), "task_002", task_title="", is_reused_slot=True)
+    assert p_reused_empty.startswith("[TASK task_002]\n")
+
+    # 物理防回归门禁：runner.py 中仅保留函数定义，0 处自动调用 rename_conversation_best_effort
+    runner_path = Path(__file__).resolve().parents[1] / "src/gemini_subagent/desktop/runner.py"
+    src = runner_path.read_text(encoding="utf-8")
+    assert src.count("rename_conversation_best_effort(") == 1
+
+    # 尾部括号槽位标记在截断到 MAX_CONV_TITLE_CHARS 前自动剥离，避免出现截半的「（Slo」
+    brief_zh = tmp_path / "slot_zh.md"
+    brief_zh.write_text("# [工程/重] Desktop 槽位统一分类器与复用锚点命名加固（Slot 2/2）\n\n正文\n", encoding="utf-8")
+    title_zh = runner.extract_conv_title_from_brief(brief_zh, "slot_zh")
+    assert title_zh == "Desktop 槽位统一分类器与复用锚点命名加固"
+    assert "（Slo" not in title_zh
+    assert "Slot" not in title_zh
+    assert len(title_zh) <= runner.MAX_CONV_TITLE_CHARS
+
+    brief_en = tmp_path / "slot_en.md"
+    brief_en.write_text("# [工程/重] Cloud 与 Router 跨平台引导与回退加固 (Slot 1/2)\n\n正文\n", encoding="utf-8")
+    title_en = runner.extract_conv_title_from_brief(brief_en, "slot_en")
+    assert title_en == "Cloud 与 Router 跨平台引导与回退加固"
+    assert "(Slo" not in title_en
+    assert "Slot" not in title_en
+    assert len(title_en) <= runner.MAX_CONV_TITLE_CHARS
