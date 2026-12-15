@@ -44,10 +44,10 @@ gemini-subagent doctor --json
 ### Step 2: Bind Workspace & Isolate Concurrent Desktop Slots
 Bind your repository once via `gemini-subagent bind-folder --dir /path/to/your-project` (interactive guided binding). For concurrent Desktop edits, split work into **disjoint file leases** inside the same mounted repository (enforced by `LeaseConflictDetector`) or use self-contained `git clone --local` directories so macOS Seatbelt never hits an out-of-tree `.git` pointer.
 
-### Step 3: Dispatch Up to 4 Cloud + 4 Desktop Tasks
-- Provide self-contained briefs with exact file leases, acceptance commands, and explicit non-overlap rules.
-- Keep `cloud` tasks strictly read-only.
-- Keep `desktop` tasks scoped to their assigned worktree and `.venv`.
+### Step 3: Dispatch Up to 4 Cloud + 4 Desktop Tasks (Cloud-First)
+- **Prefer Cloud (`agx` / `cloud`) first** for reasoning, audits, standalone scripts, math/algorithm experiments, and public-repo sandbox checks (`2 vCPU / 7.8 GiB` remote Linux with `Python 3.11 / git / curl / pip3`; outbound `pip install`/`git clone` requires the account's Gemini Settings network toggle, and secrets must never be sent to an internet-enabled cloud VM).
+- Keep `cloud` tasks strictly isolated from local host disk and inside unique `mktemp -d /tmp/subagent_slot_XXXXXX` directories (`<= 2` simultaneous heavy Cloud-VM compute jobs + `<= 2` reasoning/light jobs).
+- Reserve `desktop` tasks for direct in-place local repository edits and `.venv` tests with explicit disjoint file leases (or independent `git clone --local` directories).
 
 ```bash
 # Default single-account safe mode (clamped automatically to <=3 total in-flight)
@@ -61,9 +61,9 @@ gemini-subagent fanout \
 
 ### Step 4: Host Verification & Merge Gate
 Once `kqueue` wakeup signals completion:
-1. Inspect `git status` and `git diff` in each worktree on the host.
+1. Inspect `git status` and `git diff` in each target repository/clone on the host.
 2. Run host-level integration tests (including TCP-bound services or cross-module builds blocked by Seatbelt).
-3. Merge verified commits into the target branch and remove temporary worktrees (`git worktree remove`).
+3. Merge verified commits into the target branch and clean up any temporary clones or excess Desktop conversations (`gemini-subagent cleanup --today --keep 4`).
 
 ## 4. Fallback & Recovery Protocol
 
